@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -712,15 +713,6 @@ func TestDispatcherGuardsAcceptanceForCloseout(t *testing.T) {
 	}
 }
 
-type lastReplyTestHub struct {
-	*fakeHub
-	client *hubClient
-}
-
-func (h lastReplyTestHub) LastReply(ctx context.Context, machine, session string) (string, string, error) {
-	return h.client.LastReply(ctx, machine, session)
-}
-
 func TestDispatcherGuardsAcceptanceForSeparateCloseoutItem(t *testing.T) {
 	const reply = "Summary: Only deployment was checked."
 	for _, tc := range []struct {
@@ -757,7 +749,7 @@ func TestDispatcherGuardsAcceptanceForSeparateCloseoutItem(t *testing.T) {
 				}})
 			}))
 			t.Cleanup(srv.Close)
-			r.d.api = lastReplyTestHub{fakeHub: r.hub, client: newHubClient(srv.URL, "test-token")}
+			r.d.api = &hubWithTurnItems{r.hub, newHubClient(srv.URL, "test-token")}
 			task := r.enqueue(EnqueueInput{PermissionProfile: PermissionReadonly, AcceptanceCommand: "true"})
 			r.tick()
 			r.hub.turnEnds("session-1", "u1", "")
@@ -786,6 +778,209 @@ func TestDispatcherGuardsAcceptanceForSeparateCloseoutItem(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDispatcherReroutesDeterministicHostHookFailure(t *testing.T) {
+	const crash = "PreToolUse hook jsonhook__agent-bypass-allow_PreToolUse_0_0 failed on read_file: signal: killed"
+	cases := map[string]func(*rig, string){
+		"turn error": func(r *rig, _ string) {
+			r.hub.turnFails("session-1", "broken", crash)
+		},
+		"startup error": func(r *rig, _ string) {
+			r.hub.set("session-1", func(s *hubSession) { s.StartError = crash })
+		},
+		"working tool error": func(r *rig, _ string) {
+			r.d.api = &hubWithTurnItems{r.hub, newTurnItemsClient(r.t, `{"items":[
+				{"kind":"tool_result", "is_error":true, "text":"`+crash+`"}
+			]}`)}
+		},
+		"blocked reply": func(r *rig, _ string) {
+			r.hub.turnEnds("session-1", "broken", "I could not read the repository.\nATS_BLOCKED: "+crash)
+			r.tick() // the first observation of a finished turn
+		},
+		"previously judged blocked reply": func(r *rig, id string) {
+			r.hub.turnEnds("session-1", "broken", "ATS_BLOCKED: "+crash)
+			current := r.task(id)
+			_, err := r.q.UpdateExec(id, current.FenceToken, r.now, func(e *Execution) {
+				e.Waiting, e.JudgedUpdate = "Agent 说它卡住了："+crash, "broken"
+			})
+			if err != nil {
+				r.t.Fatal(err)
+			}
+		},
+	}
+	for name, fail := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRigWithTodoServer(t, nil)
+			const spare = "machine-2"
+			r.cfg.Machines = append(r.cfg.Machines, spare)
+			r.hub.machines = append(r.hub.machines, hubMachine{ID: spare, Online: true})
+			zero := 0
+			task := r.enqueue(EnqueueInput{AgentType: "agy", MaxRetries: &zero})
+			r.tick()
+			first := r.task(task.ID)
+			if first.Exec == nil || first.Exec.MachineID != testMachine {
+				t.Fatalf("initial dispatch: %+v", first)
+			}
+			fail(r, task.ID)
+			r.tick()
+			got := r.task(task.ID)
+			if got.State != StateRunning || got.AttemptNo != 2 || got.Exec.MachineID != spare || got.RetriesLeft != task.RetriesLeft {
+				t.Fatalf("expected immediate reroute with original budget: %+v", got)
+			}
+			if len(got.Reports) != 1 || got.Reports[0].ErrorClass != hostHookFailureClass || !strings.Contains(got.Reports[0].Message, crash) {
+				t.Fatalf("failure evidence: %+v", got.Reports)
+			}
+			if !slices.Equal(r.hub.interrupts, []string{"session-1"}) || len(r.hub.messages) != 0 {
+				t.Fatalf("interrupts=%v continuations=%v", r.hub.interrupts, r.hub.messages)
+			}
+			if !slices.Equal(r.hub.detached, []string{"todo_1/session-1"}) {
+				t.Fatalf("failed session still attached to the to-do: %v", r.hub.detached)
+			}
+
+			sameRuntime := r.enqueue(EnqueueInput{AgentType: "agy"})
+			otherRuntime := r.enqueue(EnqueueInput{AgentType: AgentCodex})
+			r.tick()
+			if got := r.task(sameRuntime.ID); got.State != StateQueued || got.AttemptNo != 0 {
+				t.Fatalf("busy alternate let agy return to the broken host: %+v", got)
+			}
+			if got := r.task(otherRuntime.ID); got.Exec == nil || got.Exec.MachineID != testMachine {
+				t.Fatalf("cooldown should be specific to the failed runtime: %+v", got)
+			}
+		})
+	}
+}
+
+type hubWithTurnItems struct {
+	hubAPI
+	client *hubClient
+}
+
+func (h *hubWithTurnItems) LastTurn(ctx context.Context, machine, session string, readReply bool) (hubTurn, error) {
+	return h.client.LastTurn(ctx, machine, session, readReply)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newTurnItemsClient(t *testing.T, response string) *hubClient {
+	t.Helper()
+	client := newHubClient("http://hub.example", "test-token")
+	client.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || !strings.HasSuffix(req.URL.Path, "/items") || req.URL.Query().Get("turns") != "1" {
+			t.Errorf("expected latest turn, got %s %s", req.Method, req.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response))}, nil
+	})
+	return client
+}
+
+func TestLastTurnIgnoresQuotedAndRecoveredHookFailures(t *testing.T) {
+	const crash = "PreToolUse hook for run_command: SIGKILL"
+	for _, items := range []string{
+		`{"kind":"text","role":"assistant","text":"` + crash + `"}`,
+		`{"kind":"tool_result","is_error":true,"text":"` + crash + `"},{"kind":"tool_result","text":"read succeeded"}`,
+		`{"kind":"tool_result","is_error":true,"text":"run_command exited: signal: killed"}`,
+		`{"kind":"tool_result","is_error":true,"text":"PreToolUse hook denied run_command"}`,
+	} {
+		client := newTurnItemsClient(t, `{"items":[`+items+`]}`)
+		turn, err := client.LastTurn(t.Context(), testMachine, "session-1", true)
+		if err != nil || turn.HookError != "" {
+			t.Errorf("items %s: %+v, %v", items, turn, err)
+		}
+	}
+}
+
+func TestDispatcherHonorsTrailingCloseoutAfterRecoveredHookError(t *testing.T) {
+	r := newRigWithTodoServer(t, nil)
+	const reply = "Summary: Only deployment was checked."
+	r.d.api = &hubWithTurnItems{r.hub, newTurnItemsClient(t, `{"items":[
+		{"kind":"tool_result","is_error":true,"text":"PreToolUse hook for run_command: SIGKILL"},
+		{"kind":"tool_result","text":"read succeeded"},
+		{"kind":"text","role":"assistant","text":"`+reply+`"},
+		{"kind":"text","role":"assistant","text":"<closeout status=\"not_done\">\nmissing: Check the rollback path\n</closeout>"}
+	]}`)}
+	zero := 0
+	task := r.enqueue(EnqueueInput{AcceptanceCommand: "true", MaxRetries: &zero})
+	r.tick()
+	r.hub.turnEnds("session-1", "u1", "")
+	r.tick()
+	r.tick()
+
+	got := r.task(task.ID)
+	if got.State != StateFailed || got.Verdict != VerdictFail || slices.Contains(r.nodes.calls, "ats.accept") {
+		t.Fatalf("incomplete closeout reached acceptance: %+v, calls %v", got, r.nodes.calls)
+	}
+	if rep := lastReport(got); rep == nil || rep.ErrorClass != "incomplete" || rep.FullReply != reply {
+		t.Fatalf("expected upstream closeout decision and display reply: %+v", rep)
+	}
+}
+
+func TestDispatcherPreservesInFlightContinuationWithStaleHookError(t *testing.T) {
+	r := newRigWithTodoServer(t, nil)
+	task := r.enqueue(EnqueueInput{AgentType: "agy"})
+	r.tick()
+	active := r.task(task.ID)
+	continuedAt := r.now
+	_, err := r.q.UpdateExec(task.ID, active.FenceToken, r.now, func(e *Execution) {
+		e.ContinueCount = 1
+		e.ContinuedAt, e.ContinuedErrorAt = &continuedAt, "failed-turn"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.hub.set("session-1", func(s *hubSession) {
+		s.State, s.UpdatedAt = "working", "resumed-turn"
+		s.TurnError = "PreToolUse hook for run_command: signal: killed"
+	})
+
+	r.tick()
+
+	if got := r.task(task.ID); got.State != StateRunning || got.AttemptNo != 1 || got.Exec == nil || got.Exec.ContinuedAt != nil {
+		t.Fatalf("stale error interrupted the resumed turn: %+v", got)
+	}
+}
+
+func TestHostHookCooldownSurvivesRestartAndExpires(t *testing.T) {
+	r := newRigWithTodoServer(t, nil)
+	const spare = "machine-2"
+	r.cfg.Machines = append(r.cfg.Machines, spare)
+	r.hub.machines = append(r.hub.machines, hubMachine{ID: spare, Online: true})
+	task := r.enqueue(EnqueueInput{AgentType: "agy", Machine: testMachine})
+	r.tick()
+	r.hub.turnFails("session-1", "broken", "PreToolUse hook for run_command: signal: killed")
+	r.tick()
+	got := r.task(task.ID)
+	if got.State != StateFailed || got.FailureReason != hostHookFailureClass || got.RetriesLeft != task.RetriesLeft || got.AttemptNo != 1 {
+		t.Fatalf("hook failure on a pinned task must stop without retries: %+v", got)
+	}
+
+	next := r.enqueue(EnqueueInput{AgentType: "agy", Machine: testMachine})
+	reloaded, err := NewQueue(filepath.Dir(r.q.dataFile), r.cfg.queueConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := reloaded.PlanSchedule(r.now)
+	if len(plan.AdmittedCandidates) != 0 || len(plan.DeferredCandidates) != 1 || plan.DeferredCandidates[0].HoldReason != "host_hook_cooldown" {
+		t.Fatalf("restart discarded cooldown: %+v", plan)
+	}
+	plan = reloaded.PlanSchedule(r.now.Add(breakerCooldown))
+	if len(plan.AdmittedCandidates) != 1 || plan.AdmittedCandidates[0].TaskID != next.ID || plan.AdmittedCandidates[0].TargetMachine != testMachine {
+		t.Fatalf("expired cooldown kept blocking the host: %+v", plan)
+	}
+}
+
+func TestDispatcherKeepsLegitimateQuestionAboutHookFailure(t *testing.T) {
+	r := newRigWithTodoServer(t, nil)
+	task := r.enqueue(EnqueueInput{AgentType: "agy"})
+	r.tick()
+	r.hub.turnEnds("session-1", "question", "The logs mention PreToolUse hook failure: signal: killed.\nATS_BLOCKED: Which repository should I inspect?")
+	r.tick()
+	r.tick()
+	if got := r.task(task.ID); got.State != StateNeedsInput || got.AttemptNo != 1 || len(got.Reports) != 0 {
+		t.Fatalf("a question about the task should keep waiting: %+v", got)
 	}
 }
 

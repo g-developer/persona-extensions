@@ -8,3 +8,9 @@ Claude Code (`bypassPermissions`) and Google Antigravity CLI (`agy`, `toolPermis
 - [Installation](../../docs/installation.md)
 - [Development and tests](../../docs/development.md)
 - [Manifest](persona-extension.json)
+
+## macOS packaging
+
+`scripts/package.sh` uses Go 1.26.11 for the Darwin builds of this extension and ATS to support macOS 12 Monterey. Go 1.27 requires macOS 13 Ventura. These builds use `CGO_ENABLED=0`, so the Go toolchain determines the deployment target and writes an ad-hoc signature for arm64.
+
+The node tests its executable with empty hook input before registering it, during heartbeat refreshes and when status is requested. If the probe fails, the node removes the tagged Claude Code and Antigravity entries. It records the failure on the node and shows a warning in status.

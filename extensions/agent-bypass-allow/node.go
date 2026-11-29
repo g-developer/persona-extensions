@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -48,6 +49,7 @@ type node struct {
 	configured    []string
 	agyConfigured []string
 	profiles      string // Persona's assistant channel profiles, beside node-plugins
+	hookProblem   string
 
 	// beatWG is the heartbeat ticker goroutine. cleanup joins it before it removes the heartbeat, so a beat
 	// already due cannot land during cleanup and recreate the file (a fresh heartbeat with the entry still in
@@ -73,7 +75,11 @@ type status struct {
 	Recent  []auditEntry `json:"recent"`
 }
 
-const recentShown = 30
+const (
+	recentShown      = 30
+	hookProbeTimeout = 5 * time.Second
+	hookProbeFailed  = "hook executable self-test failed"
+)
 
 var (
 	errHomeUnavailable = errors.New("cannot determine home directory")
@@ -90,6 +96,7 @@ func (n *node) program(id, version string) ext.Program {
 			}
 			n.mu.Lock()
 			defer n.mu.Unlock()
+			n.checkHookExecutable(ctx)
 			return status{Version: version, Dirs: n.check(), Recent: minimizeAudit(readAudit(n.data, recentShown))}, nil
 		}},
 	}
@@ -140,11 +147,10 @@ func (n *node) init(ctx context.Context, in *ext.Init, _ *ext.Hub) (map[string]a
 	if err := writeFileAtomic(filepath.Join(n.data, optionsFile), opts); err != nil {
 		return nil, sanitizeInitError("cannot save options", err) // the hook must not read an old setting
 	}
-	n.beat()
-	n.mu.Lock()
-	n.install(c.dirs())
-	n.installAgy(n.agyConfigured)
-	n.mu.Unlock()
+	n.refresh(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	n.beatWG.Add(1)
 	go func() {
 		defer n.beatWG.Done()
@@ -155,7 +161,7 @@ func (n *node) init(ctx context.Context, in *ext.Init, _ *ext.Hub) (map[string]a
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				n.refresh()
+				n.refresh(ctx)
 			}
 		}
 	}()
@@ -171,14 +177,58 @@ func (n *node) beat() {
 	}
 }
 
-// refresh is the heartbeat tick: renew freshness, then install newly created
-// profiles and replace stale entries with this executable's current command.
-func (n *node) refresh() {
-	n.beat()
+// refresh 在续写心跳之前检查可执行文件，并同步新建 profile 中的钩子。
+func (n *node) refresh(ctx context.Context) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.checkHookExecutable(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	n.install(nil)
 	n.installAgy(n.agyConfigured)
+	if n.hookProblem == "" {
+		n.beat()
+	}
+}
+
+// 调用方持有 n.mu。hook 入口收到空标准输入时会静默退出。
+func (n *node) checkHookExecutable(ctx context.Context) {
+	if n.bin == "" || n.hookProblem != "" || ctx.Err() != nil {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, hookProbeTimeout)
+	defer cancel()
+	err := exec.CommandContext(probeCtx, n.bin, "hook").Run()
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+		err = errors.New("timed out")
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	n.hookProblem = hookProbeFailed + ": " + err.Error()
+	fmt.Fprintf(os.Stderr, "%s: %s\n", currentExtensionID, n.hookProblem)
+	if err := os.Remove(filepath.Join(n.data, heartbeatFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "%s: cannot remove heartbeat\n", currentExtensionID)
+	}
+	for i := range n.dirs {
+		if s := &n.dirs[i]; s.settingsPath != "" {
+			n.disableHook(s)
+			fmt.Fprintf(os.Stderr, "%s: %s: %s\n", currentExtensionID, s.Dir, s.Error)
+		}
+	}
+}
+
+func (n *node) disableHook(s *dirState) {
+	s.Installed = false
+	s.Error = n.hookProblem
+	if err := n.removeHook(*s); err != nil {
+		s.Error += "; cleanup failed: " + sanitizeDirError(err)
+	}
 }
 
 // install puts the entry into each explicitly configured directory and each
@@ -240,7 +290,9 @@ func (n *node) install(dirs []string) {
 				s.settingsPath = settingsPath(abs)
 			}
 			s.Settings = foldDisplayPath(abs, s.settingsPath)
-			if _, err := installHookWith(s.settingsPath, cmp.Or(n.matcher, hookMatcher), hookCommand(n.bin, abs, n.data)); err != nil {
+			if n.hookProblem != "" {
+				n.disableHook(&s)
+			} else if _, err := installHookWith(s.settingsPath, cmp.Or(n.matcher, hookMatcher), hookCommand(n.bin, abs, n.data)); err != nil {
 				s.Error = sanitizeDirError(err)
 			} else {
 				s.Installed = true
@@ -333,7 +385,9 @@ func (n *node) installAgy(agyDirs []string) {
 		default:
 			s.settingsPath = agyHooksPath(abs)
 			s.Settings = foldDisplayPath(abs, s.settingsPath)
-			if _, err := installAgyHookWith(s.settingsPath, cmp.Or(n.agyMatcher, agyHookMatcher), agyHookCommand(n.bin, abs, n.data)); err != nil {
+			if n.hookProblem != "" {
+				n.disableHook(&s)
+			} else if _, err := installAgyHookWith(s.settingsPath, cmp.Or(n.agyMatcher, agyHookMatcher), agyHookCommand(n.bin, abs, n.data)); err != nil {
 				s.Error = sanitizeDirError(err)
 			} else {
 				s.Installed = true
@@ -360,6 +414,26 @@ func (n *node) check() []dirState {
 		out[i] = s
 	}
 	return out
+}
+
+func (n *node) removeHook(s dirState) error {
+	// 自动发现的 profile 可能在注册后被替换，清理前再次验证路径。
+	if s.auto {
+		settings, err := n.automaticSettingsPath(s.Dir)
+		if err != nil {
+			return nil
+		}
+		s.settingsPath = settings
+	}
+	if s.settingsPath == "" {
+		return nil
+	}
+	if s.agy {
+		_, err := uninstallAgyHook(s.settingsPath)
+		return err
+	}
+	_, err := uninstallHook(s.settingsPath)
+	return err
 }
 
 // cleanup takes the entries out and stops the heartbeat; the program is about to exit. ext.Main has returned by
@@ -455,25 +529,7 @@ func (n *node) cleanup() {
 		n.dirs = append(n.dirs, s)
 	}
 	for _, s := range n.dirs {
-		// Only automatic discovery has the no-symlink-escape rule. An explicit
-		// config_dir keeps the extension's existing settings-symlink semantics.
-		if s.auto {
-			settings, err := n.automaticSettingsPath(s.Dir)
-			if err != nil {
-				continue
-			}
-			s.settingsPath = settings
-		}
-		if s.settingsPath == "" {
-			continue
-		}
-		var err error
-		if s.agy {
-			_, err = uninstallAgyHook(s.settingsPath)
-		} else {
-			_, err = uninstallHook(s.settingsPath)
-		}
-		if err != nil {
+		if err := n.removeHook(s); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %s: %s\n", currentExtensionID, s.Dir, sanitizeDirError(err))
 		}
 	}

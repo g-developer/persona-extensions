@@ -548,7 +548,7 @@ func TestNodeRefreshKeepsAgyThroughStatusAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &node{bin: "/opt/bin/" + currentExtensionID}
+	n := &node{bin: workingHookExecutable(t)}
 	in := &ext.Init{}
 	in.Extension = &wire.ExtensionInfo{ID: currentExtensionID, DataDir: e.data}
 	in.InitializeParams.Config = config
@@ -568,7 +568,7 @@ func TestNodeRefreshKeepsAgyThroughStatusAndCleanup(t *testing.T) {
 		t.Fatal("agy hook not installed before refresh")
 	}
 
-	n.refresh()
+	n.refresh(ctx)
 	states := n.check()
 	if len(states) != 2 || !states[1].agy || !states[1].Installed {
 		t.Errorf("refresh dropped the agy status: %+v", states)
@@ -818,7 +818,7 @@ func TestAgyHooksInstallUninstallAndNode(t *testing.T) {
 `
 	writeJSON(t, hooksFile, userHooks)
 
-	n := &node{bin: "/opt/bin/" + currentExtensionID}
+	n := &node{bin: workingHookExecutable(t)}
 	in := &ext.Init{}
 	in.Extension = &wire.ExtensionInfo{ID: currentExtensionID, DataDir: e.data}
 	in.InitializeParams.Config = json.RawMessage(`{"machines":["m1"],"assistant_writes":true}`)
@@ -872,7 +872,7 @@ func TestAgyHooksInstallUninstallAndNode(t *testing.T) {
 	if err := os.RemoveAll(e.gemini); err != nil {
 		t.Fatal(err)
 	}
-	n2 := &node{bin: "/opt/bin/" + currentExtensionID}
+	n2 := &node{bin: n.bin}
 	in2 := &ext.Init{}
 	in2.Extension = &wire.ExtensionInfo{ID: currentExtensionID, DataDir: e.data}
 	in2.InitializeParams.Config = json.RawMessage(`{"machines":["m1"],"agy_dirs":["~/.gemini"]}`)
@@ -1053,6 +1053,11 @@ func TestInstallAgyHookMergesExistingKeyWithoutDuplicates(t *testing.T) {
 		"existing Stop event under our key": `{
 			"agent-bypass-allow": {
 				"Stop": [{"type": "command", "command": "user-stop", "timeout": 5}]
+			}
+		}`,
+		"new event under our key": `{
+			"agent-bypass-allow": {
+				"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "prompt-guard"}]}]
 			}
 		}`,
 		"existing non-owned PreToolUse under our key": `{

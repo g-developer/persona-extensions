@@ -178,7 +178,7 @@ func uninstallAgyHook(path string) (bool, error) {
 			if err := setAgyPreToolGroups(&spec, rest); err != nil {
 				return false, err
 			}
-			if (m.Key == currentExtensionID || m.Key == legacyExtensionID || len(spec) == 0) && !agySpecHasEvents(&spec) {
+			if len(spec) == 0 {
 				continue
 			}
 			b, err := marshalPlain(spec)

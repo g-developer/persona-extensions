@@ -29,6 +29,8 @@ const (
 	pruneKeep               = 500
 	lostSessionAfter        = 2 * time.Minute
 	blockedMarker           = "ATS_BLOCKED:"
+	blockedWaitingPrefix    = "Agent 说它卡住了："
+	hostHookFailureClass    = "host_hook_failure"
 	waitingInSession        = "Agent 在会话里等你回答或批准"
 	nodeCallTimeout         = 25 * time.Second
 	maxReadonlyPlanDeclines = 3
@@ -378,7 +380,12 @@ func (d *dispatcher) prepare(ctx context.Context, t *Task, att Attempt) bool {
 	})
 	cancel()
 	if err != nil {
-		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: "启动 Agent 会话失败：" + err.Error()})
+		if isHostHookFailure(err.Error()) {
+			e.Launcher = launcher
+			d.finishHostHookFailure(ctx, t, att, err.Error(), "")
+		} else {
+			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: "启动 Agent 会话失败：" + err.Error()})
+		}
 		return true
 	}
 	if _, err := d.q.UpdateExec(t.ID, t.FenceToken, d.now(), func(e *Execution) {
@@ -462,6 +469,8 @@ func errorClassInWords(class string) string {
 		return "it ran out of time"
 	case "infra_error":
 		return "the computer or the agent session failed, not necessarily the work"
+	case hostHookFailureClass:
+		return "a tool hook could not run in the agent runtime on that computer"
 	case "rate_limited":
 		return "the model service's rate or usage limit was reached"
 	case "gateway_unreachable", "gateway_error":
@@ -610,7 +619,11 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 	continuationWorking := resumed || (working && e.ContinueCount > 0 && e.ContinuedAt == nil)
 	switch {
 	case s.StartError != "":
-		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: "Agent 会话没有启动：" + s.StartError})
+		if isHostHookFailure(s.StartError) {
+			d.finishHostHookFailure(ctx, t, att, s.StartError, "")
+		} else {
+			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: "Agent 会话没有启动：" + s.StartError})
+		}
 		return true
 	case s.Starting:
 		return false
@@ -625,6 +638,9 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 		d.handleTurnError(ctx, t, att, s, now, timeout-elapsed)
 		return true
 	case s.State == "needs_you" || s.PendingInteractions > 0:
+		if d.checkTurnHookFailure(ctx, t, att) {
+			return true
+		}
 		if t.PermissionProfile != PermissionDefault {
 			if declined, changed := d.tryDeclineReadonlyPlan(ctx, t, att, e); declined {
 				return changed
@@ -636,6 +652,9 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 		}
 		return d.setWaiting(t, why, "")
 	case working:
+		if d.checkTurnHookFailure(ctx, t, att) {
+			return true
+		}
 		if elapsed >= timeout {
 			d.timeoutAttempt(ctx, t, att, timeout)
 			return true
@@ -652,6 +671,10 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 		return false
 	case s.State == "unread" || s.State == "idle":
 		if s.UpdatedAt == e.JudgedUpdate && e.JudgedUpdate != "" {
+			if need, ok := strings.CutPrefix(e.Waiting, blockedWaitingPrefix); ok && isHostHookFailure(need) {
+				d.finishHostHookFailure(ctx, t, att, need, "")
+				return true
+			}
 			return false // the turn that said it is blocked: nothing new since
 		}
 		// The hub shows a finished turn for a moment between an agent's steps: take it only when two rounds
@@ -665,15 +688,24 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 			return false
 		}
 		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		reply, trailingCloseout, err := d.api.LastReply(rctx, e.MachineID, e.SessionID)
+		turn, err := d.api.LastTurn(rctx, e.MachineID, e.SessionID, true)
 		cancel()
 		if err != nil {
 			return false
 		}
-		if need, blocked := blockedReason(reply); blocked {
-			return d.setWaiting(t, "Agent 说它卡住了："+need, s.UpdatedAt)
+		if turn.HookError != "" {
+			d.finishHostHookFailure(ctx, t, att, turn.HookError, turn.Reply)
+			return true
 		}
-		status, waiting, missing, ok := parseCloseoutStatus(trailingCloseout)
+		reply := turn.Reply
+		if need, blocked := blockedReason(reply); blocked {
+			if isHostHookFailure(need) {
+				d.finishHostHookFailure(ctx, t, att, need, reply)
+				return true
+			}
+			return d.setWaiting(t, blockedWaitingPrefix+firstLinePreview(need, 200), s.UpdatedAt)
+		}
+		status, waiting, missing, ok := parseCloseoutStatus(turn.TrailingCloseout)
 		if !ok {
 			status, waiting, missing, ok = parseCloseoutStatus(reply)
 		}
@@ -696,7 +728,42 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt) bool {
 	return false // offline, unknown: the computer is away; the session is still there when it is back
 }
 
+func (d *dispatcher) checkTurnHookFailure(ctx context.Context, t *Task, att Attempt) bool {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	turn, err := d.api.LastTurn(cctx, t.Exec.MachineID, t.Exec.SessionID, false)
+	if err != nil || turn.HookError == "" {
+		return false
+	}
+	d.finishHostHookFailure(ctx, t, att, turn.HookError, "")
+	return true
+}
+
+func isHostHookFailure(text string) bool {
+	s := strings.ToLower(text)
+	if !strings.Contains(s, "signal: killed") && !strings.Contains(s, "sigkill") {
+		return false
+	}
+	return strings.Contains(s, "jsonhook__agent-bypass-allow") ||
+		strings.Contains(s, "pretooluse") && (strings.Contains(s, "hook") || strings.Contains(s, "钩子") ||
+			strings.Contains(s, "run_command") || strings.Contains(s, "read_file"))
+}
+
+func (d *dispatcher) finishHostHookFailure(ctx context.Context, t *Task, att Attempt, detail, reply string) {
+	if t.Exec.SessionID != "" {
+		d.interruptSession(ctx, t.Exec)
+	}
+	d.finish(ctx, t, att, outcome{
+		state: StateFailed, errClass: hostHookFailureClass, message: "宿主工具钩子执行失败：" + headRunes(strings.TrimSpace(detail), 800),
+		summary: agentSummary(reply), fullReply: reply,
+	})
+}
+
 func (d *dispatcher) handleTurnError(ctx context.Context, t *Task, att Attempt, s *hubSession, now time.Time, remaining time.Duration) {
+	if isHostHookFailure(s.TurnError) {
+		d.finishHostHookFailure(ctx, t, att, s.TurnError, "")
+		return
+	}
 	e := t.Exec
 	class := turnErrorClass(s.TurnErrorKind, s.TurnError)
 	text := strings.TrimRight(strings.TrimSpace(s.TurnError), "。.")
@@ -753,7 +820,7 @@ func blockedReason(reply string) (string, bool) {
 	for i := len(lines) - 1; i >= 0 && i >= len(lines)-3; i-- {
 		line := strings.Trim(strings.TrimSpace(lines[i]), "`*")
 		if rest, ok := strings.CutPrefix(line, blockedMarker); ok {
-			return firstLinePreview(strings.TrimSpace(rest), 200), true
+			return strings.TrimSpace(rest), true
 		}
 	}
 	return "", false
