@@ -510,6 +510,13 @@ func (c *Client) SendTextWithID(ctx context.Context, peer, contextToken, clientI
 		return "", err
 	}
 	if err := refusal(out, "the message"); err != nil {
+		// iLink 的 -2 也可能表示限流或其他拒绝，只将已知的上下文失效表现用于尝试新上下文。
+		if n, _ := responseInt(out["ret"]); n == -2 {
+			switch strings.ToLower(strings.TrimSpace(str(out, "errmsg"))) {
+			case "", "prepare failed", "unknown error":
+				return "", &Error{Code: CodeProtocol, Msg: "iLink rejected the message (-2), possibly due to stale conversation context", err: ErrSendContextRejected}
+			}
+		}
 		return "", err
 	}
 	return responseMessageID(out["message_id"]), nil
