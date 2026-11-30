@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -739,14 +740,32 @@ func (d *dispatcher) checkTurnHookFailure(ctx context.Context, t *Task, att Atte
 	return true
 }
 
+var (
+	hostHookID         = regexp.MustCompile(`(?:\bjsonhook__(?:agent|claude)-bypass-allow(?:_\w+)?|--persona-extension=(?:agent|claude)-bypass-allow)(?:$|[^\w-])`)
+	hookDiagnosticWord = regexp.MustCompile(`\b(?:pretooluse|hook)\b|_pretooluse(?:_|\b)`)
+	hookKillSignal     = regexp.MustCompile(`\b(?:signal: killed|sigkill)\b`)
+	ordinaryExitCode   = regexp.MustCompile(`\bexit (?:status|code) 1\b`)
+)
+
 func isHostHookFailure(text string) bool {
-	s := strings.ToLower(text)
-	if !strings.Contains(s, "signal: killed") && !strings.Contains(s, "sigkill") {
-		return false
+	return hostHookFailureLine(text, false) != ""
+}
+
+func hostHookFailureLine(text string, hookMetadata bool) string {
+	var diagnostic string
+	for rawLine := range strings.SplitSeq(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "--- fail:") || strings.HasPrefix(lower, "=== run") ||
+			strings.HasPrefix(lower, "fail\t") || ordinaryExitCode.MatchString(lower) {
+			return ""
+		}
+		if diagnostic == "" && hookKillSignal.MatchString(lower) &&
+			(hookMetadata || (hostHookID.MatchString(lower) && hookDiagnosticWord.MatchString(lower))) {
+			diagnostic = line
+		}
 	}
-	return strings.Contains(s, "jsonhook__agent-bypass-allow") ||
-		strings.Contains(s, "pretooluse") && (strings.Contains(s, "hook") || strings.Contains(s, "钩子") ||
-			strings.Contains(s, "run_command") || strings.Contains(s, "read_file"))
+	return diagnostic
 }
 
 func (d *dispatcher) finishHostHookFailure(ctx context.Context, t *Task, att Attempt, detail, reply string) {

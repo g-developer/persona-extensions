@@ -1125,3 +1125,50 @@ func TestInstallAgyHookMergesExistingKeyWithoutDuplicates(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallAgyHookPreservesUnknownLegacyEvents(t *testing.T) {
+	const event = `"UserPromptSubmit":[{"hooks":[{"type":"command","command":"prompt-guard"}]}]`
+	const legacyOnly = `{"claude-bypass-allow":{` + event + `}}`
+	for name, initial := range map[string]string{
+		"without PreToolUse": legacyOnly,
+		"with owned PreToolUse": `{"claude-bypass-allow":{
+			"PreToolUse":[{"matcher":"read_file","hooks":[{"type":"command","command":"/opt/bin/legacy hook ` + tagFlag + `"}]}],
+			` + event + `}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			hooksFile := filepath.Join(t.TempDir(), "hooks.json")
+			writeJSON(t, hooksFile, initial)
+			cmd := agyHookCommand("/opt/bin/"+currentExtensionID, "/config", "/data")
+			if changed, err := installAgyHookWith(hooksFile, agyHookMatcher, cmd); err != nil || !changed {
+				t.Fatalf("installAgyHookWith: changed=%v err=%v", changed, err)
+			}
+			raw, err := os.ReadFile(hooksFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var installed map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &installed); err != nil {
+				t.Fatal(err)
+			}
+			if !sameJSON(installed[legacyExtensionID], []byte(`{`+event+`}`)) {
+				t.Fatalf("legacy key should keep only the user's event:\n%s", raw)
+			}
+			if installed[currentExtensionID] == nil || !hasAgyHook(hooksFile) {
+				t.Fatalf("hook not installed under %q:\n%s", currentExtensionID, raw)
+			}
+			if changed, err := installAgyHookWith(hooksFile, agyHookMatcher, cmd); err != nil || changed {
+				t.Fatalf("second installAgyHookWith: changed=%v err=%v", changed, err)
+			}
+			if changed, err := uninstallAgyHook(hooksFile); err != nil || !changed {
+				t.Fatalf("uninstallAgyHook: changed=%v err=%v", changed, err)
+			}
+			after, err := os.ReadFile(hooksFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sameJSON(after, []byte(legacyOnly)) {
+				t.Fatalf("uninstall did not preserve the user's event:\n%s", after)
+			}
+		})
+	}
+}
