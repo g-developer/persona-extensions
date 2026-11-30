@@ -238,21 +238,35 @@ func (b *Bot) sendIn(ctx context.Context, gen uint64, p wire.ChannelSendParams) 
 	defer cancel()
 	peer := creds.UserID
 	refreshed := false
-	sendText := func(id, text string) (string, error) {
-		serverID, err := c.SendTextWithID(ctx, peer, contextToken, id, text)
+	refreshContext := func(err error) bool {
 		if refreshed || !errors.Is(err, ilink.ErrSendContextRejected) || ctx.Err() != nil {
-			return serverID, err
+			return false
 		}
-		// 只用同一绑定收到的新上下文重试一次，沿用分片的 client_id。
 		b.mu.Lock()
+		defer b.mu.Unlock()
+		if gen != b.sendGen || b.client != c || b.st.Creds != creds {
+			return false
+		}
 		latest := b.st.Context
-		current := gen == b.sendGen && b.client == c && b.st.Creds == creds
-		b.mu.Unlock()
-		if !current || latest == "" || latest == contextToken {
-			return serverID, err
+		if latest == "" || latest == contextToken {
+			return false
 		}
 		contextToken, refreshed = latest, true
-		return c.SendTextWithID(ctx, peer, contextToken, id, text)
+		return true
+	}
+	sendText := func(id, text string) (string, error) {
+		serverID, err := c.SendTextWithID(ctx, peer, contextToken, id, text)
+		if refreshContext(err) {
+			return c.SendTextWithID(ctx, peer, contextToken, id, text)
+		}
+		return serverID, err
+	}
+	sendImage := func(id string, upload ilink.Uploaded) (string, error) {
+		serverID, err := c.SendImage(ctx, peer, contextToken, id, upload)
+		if refreshContext(err) {
+			return c.SendImage(ctx, peer, contextToken, id, upload)
+		}
+		return serverID, err
 	}
 	ids := sendIDsOf(p.Ref, peer, round, sum, len(parts), len(p.Images))
 	pr := b.resume(p.Ref, gen, ids)
@@ -284,7 +298,7 @@ func (b *Bot) sendIn(ctx context.Context, gen uint64, p wire.ChannelSendParams) 
 			continue
 		}
 		up := pr.uploaded(id)
-		switch b.sendImage(ctx, c, peer, contextToken, p.ReplyTo, p.Ref, id, i, len(p.Images), img, &up) {
+		switch b.sendImage(ctx, c, sendImage, peer, p.ReplyTo, p.Ref, id, i, len(p.Images), img, &up) {
 		case imageFailed:
 			pr.upload, pr.uploadOf = up, id
 			return failed(nil)
@@ -549,7 +563,7 @@ const (
 // that only sends it, and Send keeps it for the hub's next send of the ref. Its final result is logged like a text
 // piece's, with image=i/n in place of part=i/n (never the picture, its upload URL or keys); a picture WeChat confirmed
 // goes into the quote index.
-func (b *Bot) sendImage(ctx context.Context, c *ilink.Client, peer, contextToken, replyTo, ref, id string, i, n int, img wire.ChannelBlob, upload *ilink.Uploaded) imageResult {
+func (b *Bot) sendImage(ctx context.Context, c *ilink.Client, send func(string, ilink.Uploaded) (string, error), peer, replyTo, ref, id string, i, n int, img wire.ChannelBlob, upload *ilink.Uploaded) imageResult {
 	started := time.Now()
 	head := fmt.Sprintf("wechat: send reply_to=%q ref=%q image=%d/%d", replyTo, ref, i+1, n)
 	data, err := base64.StdEncoding.DecodeString(img.Data)
@@ -571,7 +585,7 @@ func (b *Bot) sendImage(ctx context.Context, c *ilink.Client, peer, contextToken
 				return err
 			}
 		}
-		serverID, err = c.SendImage(ctx, peer, contextToken, id, *upload)
+		serverID, err = send(id, *upload)
 		return err
 	})
 	took := time.Since(started)

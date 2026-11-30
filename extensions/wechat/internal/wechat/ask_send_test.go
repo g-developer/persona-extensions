@@ -183,6 +183,114 @@ func TestProactiveAskWithRejectedContext(t *testing.T) {
 	}
 }
 
+func TestSendWithRefreshedImageContext(test *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		withText   bool
+		refuseText bool
+		reason     string
+	}{
+		{name: "image only"},
+		{name: "text then a refused image", withText: true, reason: "  Prepare Failed  "},
+		{name: "image uses the context refreshed by text", withText: true, refuseText: true, reason: "unknown error"},
+	} {
+		test.Run(scenario.name, func(test *testing.T) {
+			fixture := newRigWithILink(test, true, &fakeILink{t: test})
+			fixture.ilink.say(owner, "old owner message")
+			eventually(test, "the old owner message", func() bool { return len(fixture.hub.got()) == 1 })
+			oldContext := fixture.secrets.state(test).Context
+			picture := testPicture(1)
+			send := wire.ChannelSendParams{Contribution: ID, Ref: "answer:picture", Kind: wire.ChannelSendKindAnswer, Images: []wire.ChannelBlob{picture}}
+			wantCalls := tally{sends: 2, uploadURLs: 1, cdn: 1}
+			if scenario.withText {
+				send.Text = "A picture for you"
+				wantCalls.sends++
+			}
+
+			const sendPath = "/ilink/bot/sendmessage"
+			refusedAt := 0
+			if scenario.withText && !scenario.refuseText {
+				fixture.ilink.answer(sendPath, fakeAnswer{})
+				refusedAt = 1
+			}
+			response := map[string]any{"ret": -2}
+			if scenario.reason != "" {
+				response["errmsg"] = scenario.reason
+			}
+			requested := make(chan map[string]any, 1)
+			release := make(chan struct{})
+			fixture.ilink.answer(sendPath, fakeAnswer{body: response, before: func(ctx context.Context, body map[string]any) {
+				requested <- body["msg"].(map[string]any)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			plugin := &program{bot: fixture.bot}
+			params := mustJSON(send)
+			finished := make(chan error, 1)
+			go func() {
+				_, err := plugin.channel(ctx, "send", params)
+				finished <- err
+			}()
+			var refused map[string]any
+			select {
+			case refused = <-requested:
+			case err := <-finished:
+				test.Fatalf("channel.send finished before the expected refusal: %v", err)
+			case <-ctx.Done():
+				test.Fatal("channel.send did not make the request to refuse")
+			}
+			item := refused["item_list"].([]any)[0].(map[string]any)
+			if _, isText := item["text_item"]; isText != scenario.refuseText || refused["context_token"] != oldContext || refused["to_user_id"] != owner {
+				test.Fatalf("unexpected request to refuse: %v", refused)
+			}
+			fixture.ilink.say(owner, "fresh owner message")
+			eventually(test, "a new owner context", func() bool { return len(fixture.hub.got()) == 2 })
+			freshContext := fixture.secrets.state(test).Context
+			if freshContext == "" || freshContext == oldContext {
+				test.Fatal("the new owner message did not refresh the stored context")
+			}
+			close(release)
+			select {
+			case err := <-finished:
+				if err != nil {
+					test.Fatalf("channel.send with a fresh context: %v", err)
+				}
+			case <-ctx.Done():
+				test.Fatal("channel.send did not finish")
+			}
+
+			if got := fixture.tally(); got != wantCalls {
+				test.Fatalf("got calls %+v, want %+v", got, wantCalls)
+			}
+			fixture.ilink.mu.Lock()
+			ids := slices.Clone(fixture.ilink.clientIDs)
+			fixture.ilink.mu.Unlock()
+			if ids[refusedAt+1] != refused["client_id"] {
+				test.Fatalf("the retry did not reuse the refused request's client_id: %v", ids)
+			}
+			pictures, plain := fixture.ilink.sentPictures(test)
+			if len(pictures) != 1 || pictures[0].To != owner || pictures[0].Context != freshContext || !samePicture(plain[0], picture) {
+				test.Fatalf("want one picture delivered in the fresh owner context, got %v", pictures)
+			}
+			var wantTexts []sentText
+			if scenario.withText {
+				textContext := oldContext
+				if scenario.refuseText {
+					textContext = freshContext
+				}
+				wantTexts = []sentText{{To: owner, Context: textContext, Text: send.Text}}
+			}
+			if got := fixture.ilink.texts(); !slices.Equal(got, wantTexts) {
+				test.Fatalf("got texts %v, want %v and no skipped-image notice", got, wantTexts)
+			}
+		})
+	}
+}
+
 func TestProactiveAskResumesAfterOwnerWrites(t *testing.T) {
 	r := newRigWithILink(t, true, &fakeILink{t: t})
 	r.ilink.say(owner, "old owner message")
