@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -491,65 +492,276 @@ const (
 const summaryMarker = "Summary:"
 
 func agentSummary(reply string) string {
-	reply = strings.TrimSpace(reply)
-	lines := strings.Split(reply, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimLeft(strings.TrimSpace(lines[i]), "#*_ ")
-		rest, ok := strings.CutPrefix(line, summaryMarker)
-		if !ok {
-			continue
-		}
-		rest = strings.TrimLeft(rest, "*_ ")
-		if sum := strings.TrimSpace(strings.Join(append([]string{rest}, lines[i+1:]...), "\n")); sum != "" {
-			return headRunes(sum, summaryRunes)
-		}
-		return headRunes(reply, summaryRunes)
-	}
 	if sum := closeoutSummary(reply); sum != "" {
 		return sum
+	}
+	if strings.Contains(reply, summaryMarker) {
+		var rest, tail string
+		for line := range scanReplyLines(reply) {
+			if line.skipped {
+				continue
+			}
+			text := strings.TrimLeft(strings.TrimSpace(line.text), "#*_ ")
+			if value, ok := strings.CutPrefix(text, summaryMarker); ok {
+				rest, tail = strings.TrimLeft(value, "*_ "), reply[line.end:]
+			}
+		}
+		if sum := strings.TrimSpace(rest + "\n" + tail); sum != "" {
+			return headRunes(sum, summaryRunes)
+		}
 	}
 	return headRunes(reply, summaryRunes)
 }
 
-var closeoutTokens = regexp.MustCompile(
-	"(?m)^ {0,3}(?:`{3,}[^`\\r\\n]*|~{3,}[^\\r\\n]*|>[^\\r\\n]*)\\r?$|" +
-		`<closeout(?:[ \t]+[^<>\r\n]*)?>|</closeout>`,
+const workReportHeading = "### Persona "
+
+var markdownWorkReport = regexp.MustCompile(
+	`\A` + workReportHeading + `(?:work report|工作报告|作業報告)\r?\n(?:\r?\n)?` +
+		`- Status: (?:done|not_done|blocked)\r?\n` +
+		`- Merged: (?:yes|no|n/a)\r?\n` +
+		`- Deployed: (?:yes|no|n/a)\r?\n` +
+		`((?:- (?:Did|Artifact|Delivery|Unblock|Verified|Missing|Waiting|Next): [^\r\n]+\r?\n)*)(?:\r?\n)?---[ \t]*\z`,
 )
 
 func closeoutSummary(reply string) string {
-	if !strings.Contains(reply, "<closeout") {
+	if !strings.Contains(reply, "<closeout") && !strings.Contains(reply, workReportHeading) {
 		return ""
 	}
-	var summary, fence string
-	bodyStart := 0
-	for _, match := range closeoutTokens.FindAllStringIndex(reply, -1) {
-		token := strings.TrimSpace(reply[match[0]:match[1]])
-		switch token[0] {
-		case '>':
+	var summary string
+	var xml xmlCloseoutScanner
+	reportStart := -1
+	for line := range scanReplyLines(reply) {
+		if line.skipped {
+			reportStart = -1
 			continue
-		case '`', '~':
-			info := strings.TrimLeft(token, token[:1])
-			if fence == "" {
-				fence = token[:len(token)-len(info)]
-				bodyStart = 0
-			} else if info == "" && strings.HasPrefix(token, fence) {
-				fence = ""
+		}
+		switch {
+		case strings.HasPrefix(line.text, workReportHeading):
+			reportStart = line.start
+		case reportStart >= 0 && strings.TrimRight(line.text, " \t") == "---":
+			report := reply[reportStart : line.start+len(line.text)]
+			if fields := markdownWorkReport.FindStringSubmatch(report); fields != nil {
+				summary = cmpOr(closeoutSummaryFields(fields[1]), summary)
 			}
-			continue
+			reportStart = -1
 		}
-		if fence != "" {
-			continue
-		}
-		if token == "</closeout>" {
-			if bodyStart != 0 {
-				summary = cmpOr(closeoutSummaryFields(reply[bodyStart:match[0]]), summary)
-				bodyStart = 0
-			}
-		} else if !strings.HasSuffix(token, "/>") {
-			bodyStart = match[1]
-		}
+		summary = cmpOr(xml.scanLine(line.text), summary)
 	}
 	return truncateRunes(summary, summaryRunes)
+}
+
+var xmlCloseoutTags = regexp.MustCompile(`<closeout(?:[ \t]+[^<>\r\n]*)?>|</closeout>`)
+
+type xmlCloseoutScanner struct {
+	body strings.Builder
+	open bool
+}
+
+func (s *xmlCloseoutScanner) scanLine(line string) (summary string) {
+	if !s.open && !strings.Contains(line, "<closeout") {
+		return ""
+	}
+	tags := xmlCloseoutTags.FindAllStringIndex(line, -1)
+	var code [][2]int
+	if len(tags) > 0 {
+		code = inlineCodeSpans(line)
+	}
+	start := 0
+	for _, tag := range tags {
+		for len(code) > 0 && code[0][1] <= tag[0] {
+			code = code[1:]
+		}
+		if len(code) > 0 && code[0][0] < tag[1] {
+			continue
+		}
+		token := line[tag[0]:tag[1]]
+		switch {
+		case token == "</closeout>":
+			if s.open {
+				s.body.WriteString(line[start:tag[0]])
+				summary = cmpOr(closeoutSummaryFields(s.body.String()), summary)
+				s.body.Reset()
+				s.open = false
+			}
+		case strings.HasSuffix(token, "/>"):
+			continue
+		default:
+			s.body.Reset()
+			s.open = true
+		}
+		start = tag[1]
+	}
+	if s.open {
+		s.body.WriteString(line[start:])
+		s.body.WriteByte('\n')
+	}
+	return summary
+}
+
+var backtickRuns = regexp.MustCompile("`+")
+
+func inlineCodeSpans(line string) [][2]int {
+	runs := backtickRuns.FindAllStringIndex(line, -1)
+	var spans [][2]int
+	for i := 0; i < len(runs); i++ {
+		start, end := runs[i][0], runs[i][1]
+		backslashes := 0
+		for pos := start; pos > 0 && line[pos-1] == '\\'; pos-- {
+			backslashes++
+		}
+		if backslashes%2 != 0 {
+			start++
+		}
+		if start == end {
+			continue
+		}
+		for j := i + 1; j < len(runs); j++ {
+			if runs[j][1]-runs[j][0] == end-start {
+				spans = append(spans, [2]int{start, runs[j][1]})
+				i = j
+				break
+			}
+		}
+	}
+	return spans
+}
+
+type replyLine struct {
+	start, end int
+	text       string
+	skipped    bool
+}
+
+func scanReplyLines(reply string) iter.Seq[replyLine] {
+	return func(yield func(replyLine) bool) {
+		var blocks replyBlocks
+		offset := 0
+		for raw := range strings.Lines(reply) {
+			text := strings.TrimSuffix(strings.TrimSuffix(raw, "\n"), "\r")
+			end := offset + len(raw)
+			if !yield(replyLine{start: offset, end: end, text: text, skipped: blocks.skipLine(text)}) {
+				return
+			}
+			offset = end
+		}
+	}
+}
+
+type replyBlock uint8
+
+const (
+	replyBlockBoundary replyBlock = iota
+	replyParagraph
+	replyIndentedCode
+)
+
+type replyBlocks struct {
+	block                        replyBlock
+	fence                        byte
+	fenceLength, fenceQuoteDepth int
+}
+
+func (s *replyBlocks) skipLine(line string) bool {
+	depth, indent, text := replyLinePrefix(line)
+	var marker byte
+	var length int
+	if indent < 4 && text != "" && (text[0] == '`' || text[0] == '~') {
+		marker = text[0]
+		length = leadingByteCount(text, marker)
+	}
+	if s.fenceLength > 0 {
+		if depth >= s.fenceQuoteDepth {
+			if depth == s.fenceQuoteDepth && marker == s.fence && length >= s.fenceLength &&
+				strings.Trim(text[length:], " \t") == "" {
+				s.fenceLength = 0
+			}
+			return true
+		}
+		s.fenceLength = 0
+	}
+	if length >= 3 && (marker != '`' || !strings.ContainsRune(text[length:], '`')) {
+		s.fence, s.fenceLength, s.fenceQuoteDepth = marker, length, depth
+		s.block = replyBlockBoundary
+		return true
+	}
+	switch {
+	case depth > 0:
+		s.block = replyBlockBoundary
+		return true
+	case text == "":
+		if s.block != replyIndentedCode {
+			s.block = replyBlockBoundary
+		}
+		return s.block == replyIndentedCode || indent >= 4
+	case indent >= 4:
+		if s.block != replyParagraph {
+			s.block = replyIndentedCode
+		}
+		// Indented paragraph continuations also cannot supply a summary marker.
+		return true
+	case isATXHeadingOrThematicBreak(text):
+		s.block = replyBlockBoundary
+	default:
+		s.block = replyParagraph
+	}
+	return false
+}
+
+func replyLinePrefix(line string) (quoteDepth, indent int, text string) {
+	for {
+		indent, text = leadingIndent(line)
+		if indent >= 4 || !strings.HasPrefix(text, ">") {
+			return quoteDepth, indent, text
+		}
+		quoteDepth++
+		line = text[1:]
+		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
+			line = line[1:]
+		}
+	}
+}
+
+func leadingIndent(line string) (columns int, rest string) {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			columns++
+		case '\t':
+			columns += 4 - columns%4
+		default:
+			return columns, line[i:]
+		}
+	}
+	return columns, ""
+}
+
+func leadingByteCount(text string, b byte) int {
+	n := 0
+	for n < len(text) && text[n] == b {
+		n++
+	}
+	return n
+}
+
+func isATXHeadingOrThematicBreak(text string) bool {
+	switch marker := text[0]; marker {
+	case '#':
+		n := leadingByteCount(text, marker)
+		return n <= 6 && (n == len(text) || text[n] == ' ' || text[n] == '\t')
+	case '-', '*', '_':
+		n := 0
+		for i := 0; i < len(text); i++ {
+			switch text[i] {
+			case marker:
+				n++
+			case ' ', '\t':
+			default:
+				return false
+			}
+		}
+		return n >= 3
+	}
+	return false
 }
 
 func closeoutSummaryFields(body string) string {
@@ -964,9 +1176,10 @@ func (d *dispatcher) setWaiting(t *Task, why, judged string) bool {
 // startAcceptance: the agent is done. With no acceptance command the task ends unverified; with one, the
 // computer's program runs it.
 func (d *dispatcher) startAcceptance(ctx context.Context, t *Task, att Attempt, reply string) bool {
-	t.Exec.LastReply, t.Exec.FullReply = agentSummary(reply), reply
+	summary := agentSummary(reply)
+	t.Exec.LastReply, t.Exec.FullReply = summary, reply
 	if t.Acceptance == nil || strings.TrimSpace(t.Acceptance.Command) == "" {
-		d.finish(ctx, t, att, outcome{state: StateSucceeded, verdict: VerdictUnverified, message: reply, summary: agentSummary(reply), fullReply: reply})
+		d.finish(ctx, t, att, outcome{state: StateSucceeded, verdict: VerdictUnverified, message: reply, summary: summary, fullReply: reply})
 		return true
 	}
 	key, _ := attemptKey(t.ID, att.AttemptNo)
@@ -981,7 +1194,7 @@ func (d *dispatcher) startAcceptance(ctx context.Context, t *Task, att Attempt, 
 		return true
 	}
 	_, err = d.q.UpdateExec(t.ID, t.FenceToken, d.now(), func(e *Execution) {
-		e.Phase, e.Waiting, e.LastReply = PhaseAccepting, "", agentSummary(reply)
+		e.Phase, e.Waiting, e.LastReply = PhaseAccepting, "", summary
 		e.FullReply = reply
 	})
 	return err == nil

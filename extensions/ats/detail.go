@@ -108,11 +108,15 @@ func buildTaskView(q *Queue, id string, now time.Time, tz string) *wire.View {
 	if rep != nil {
 		var reply []wire.Component
 		summary := strings.TrimSpace(rep.Summary)
+		fullReply := strings.TrimSpace(rep.FullReply)
+		fullRunes := utf8.RuneCountInString(fullReply)
+		if fullRunes > summaryRunes && fullRunes <= detailCodeMost && summary == headRunes(fullReply, summaryRunes) {
+			summary = ""
+		}
 		if summary != "" {
 			reply = append(reply, wire.Component{Type: wire.ComponentText, Key: "summary", Text: truncateRunes(summary, detailTextMost)})
 		}
-		fullReply := strings.TrimSpace(rep.FullReply)
-		if fullRunes := utf8.RuneCountInString(fullReply); fullRunes > utf8.RuneCountInString(summary) {
+		if fullRunes > utf8.RuneCountInString(summary) {
 			note := fmt.Sprintf("完整回复共 %d 字（完整内容可通过 /tasks/%s/evidence?attempt=%d 查看）", fullRunes, t.ID, rep.AttemptNo)
 			reply = append(reply,
 				wire.Component{Type: wire.ComponentText, Key: "full-reply-note", Style: wire.TextStyleSecondary, Text: truncateRunes(note, detailTextMost)},

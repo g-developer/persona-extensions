@@ -661,16 +661,22 @@ func TestTaskPageShowsWhatATaskIsDoingAndItsEvidence(t *testing.T) {
 
 func TestPanelTaskViewShowsFullReply(t *testing.T) {
 	atLimit := strings.Repeat("字", detailCodeMost)
+	plainReply := strings.Repeat("字", 1300)
+	justOverSummaryLimit := strings.Repeat("字", summaryRunes+1)
 	const end = "\n报告结尾。"
 	tail := strings.Repeat("字", detailCodeMost-1-utf8.RuneCountInString(end)) + end
 	for _, tc := range []struct {
 		name, summary, fullReply, wantCode string
+		wantSummary                        bool
 	}{
-		{"complete reply", "摘要", "\n" + atLimit + "\n", atLimit},
-		{"long reply", strings.Repeat("摘", detailTextMost+1), "报告开头。\n" + atLimit + tail, "…" + tail},
-		{"no summary", " \n", "完整报告。", "完整报告。"},
-		{"same reply", "完整报告。", "\n完整报告。  ", ""},
-		{"no reply", "摘要", " \n", ""},
+		{"complete reply", "摘要", "\n" + atLimit + "\n", atLimit, true},
+		{"long reply", strings.Repeat("摘", detailTextMost+1), "报告开头。\n" + atLimit + tail, "…" + tail, true},
+		{"no summary", " \n", "完整报告。", "完整报告。", false},
+		{"same reply", "完整报告。", "\n完整报告。  ", "", true},
+		{"no reply", "摘要", " \n", "", true},
+		{"complete reply with prefix fallback", agentSummary(plainReply), "\n" + plainReply + "\n", plainReply, false},
+		{"one rune over summary limit", agentSummary(justOverSummaryLimit), justOverSummaryLimit, justOverSummaryLimit, false},
+		{"truncated reply with prefix fallback", agentSummary(atLimit + tail), atLimit + tail, "…" + tail, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newPageRig(t)
@@ -696,6 +702,9 @@ func TestPanelTaskViewShowsFullReply(t *testing.T) {
 						t.Errorf("%s has %d characters", item.Key, n)
 					}
 				}
+			}
+			if shown := sectionOf(view, "summary") != ""; shown != tc.wantSummary {
+				t.Errorf("summary component shown = %v, want %v", shown, tc.wantSummary)
 			}
 			if tc.wantCode == "" {
 				if sectionOf(view, "full-reply-note") != "" || sectionOf(view, "full-reply") != "" {
