@@ -50,6 +50,7 @@ type node struct {
 	agyConfigured []string
 	profiles      string // Persona's assistant channel profiles, beside node-plugins
 	hookProblem   string
+	probeTimeout  time.Duration
 
 	// beatWG is the heartbeat ticker goroutine. cleanup joins it before it removes the heartbeat, so a beat
 	// already due cannot land during cleanup and recreate the file (a fresh heartbeat with the entry still in
@@ -96,7 +97,9 @@ func (n *node) program(id, version string) ext.Program {
 			}
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			n.checkHookExecutable(ctx)
+			if n.checkHookExecutable(ctx) {
+				n.reconcileHooks()
+			}
 			return status{Version: version, Dirs: n.check(), Recent: minimizeAudit(readAudit(n.data, recentShown))}, nil
 		}},
 	}
@@ -185,6 +188,11 @@ func (n *node) refresh(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	n.reconcileHooks()
+}
+
+// 调用方持有 n.mu。
+func (n *node) reconcileHooks() {
 	n.install(nil)
 	n.installAgy(n.agyConfigured)
 	if n.hookProblem == "" {
@@ -192,16 +200,25 @@ func (n *node) refresh(ctx context.Context) {
 	}
 }
 
+// checkHookExecutable 返回是否从探测失败中恢复。
 // 调用方持有 n.mu。hook 入口收到空标准输入时会静默退出。
-func (n *node) checkHookExecutable(ctx context.Context) {
-	if n.bin == "" || n.hookProblem != "" || ctx.Err() != nil {
-		return
+func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
+	if n.bin == "" || ctx.Err() != nil {
+		return false
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, hookProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, cmp.Or(n.probeTimeout, hookProbeTimeout))
 	defer cancel()
 	err := exec.CommandContext(probeCtx, n.bin, "hook").Run()
-	if err == nil || ctx.Err() != nil {
-		return
+	if ctx.Err() != nil {
+		return false
+	}
+	if err == nil {
+		if n.hookProblem == "" {
+			return false
+		}
+		n.hookProblem = ""
+		fmt.Fprintf(os.Stderr, "%s: hook executable self-test recovered\n", currentExtensionID)
+		return true
 	}
 	if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
 		err = errors.New("timed out")
@@ -210,17 +227,23 @@ func (n *node) checkHookExecutable(ctx context.Context) {
 	if errors.As(err, &pathErr) {
 		err = pathErr.Err
 	}
-	n.hookProblem = hookProbeFailed + ": " + err.Error()
-	fmt.Fprintf(os.Stderr, "%s: %s\n", currentExtensionID, n.hookProblem)
+	if problem := hookProbeFailed + ": " + err.Error(); n.hookProblem != problem {
+		n.hookProblem = problem
+		fmt.Fprintf(os.Stderr, "%s: %s\n", currentExtensionID, problem)
+	}
 	if err := os.Remove(filepath.Join(n.data, heartbeatFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(os.Stderr, "%s: cannot remove heartbeat\n", currentExtensionID)
 	}
 	for i := range n.dirs {
 		if s := &n.dirs[i]; s.settingsPath != "" {
+			previousError := s.Error
 			n.disableHook(s)
-			fmt.Fprintf(os.Stderr, "%s: %s: %s\n", currentExtensionID, s.Dir, s.Error)
+			if s.Error != previousError {
+				logDirError(s.Dir, s.Error)
+			}
 		}
 	}
+	return false
 }
 
 func (n *node) disableHook(s *dirState) {
@@ -299,7 +322,7 @@ func (n *node) install(dirs []string) {
 			}
 		}
 		if s.Error != "" {
-			fmt.Fprintf(os.Stderr, "%s: %s: %s\n", currentExtensionID, d, s.Error)
+			logDirError(d, s.Error)
 		}
 		n.dirs = append(n.dirs, s)
 	}
@@ -394,7 +417,7 @@ func (n *node) installAgy(agyDirs []string) {
 			}
 		}
 		if s.Error != "" {
-			fmt.Fprintf(os.Stderr, "%s: %s: %s\n", currentExtensionID, d, s.Error)
+			logDirError(d, s.Error)
 		}
 		n.dirs = append(n.dirs, s)
 	}
@@ -530,7 +553,7 @@ func (n *node) cleanup() {
 	}
 	for _, s := range n.dirs {
 		if err := n.removeHook(s); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: %s: %s\n", currentExtensionID, s.Dir, sanitizeDirError(err))
+			logDirError(s.Dir, sanitizeDirError(err))
 		}
 	}
 }
@@ -566,6 +589,14 @@ func sanitizeInitError(summary string, err error) error {
 		return errors.New(summary + ": permission denied")
 	}
 	return errors.New(summary)
+}
+
+func logDirError(dir, message string) {
+	dir = strings.TrimSpace(dir)
+	if filepath.IsAbs(dir) {
+		dir = foldDisplayPath("", dir)
+	}
+	fmt.Fprintf(os.Stderr, "%s: %s: %s\n", currentExtensionID, dir, message)
 }
 
 func sanitizeDirError(err error) string {

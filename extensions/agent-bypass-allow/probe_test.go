@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNodeProbesHookBeforeKeepingSettings(t *testing.T) {
@@ -74,6 +75,74 @@ func TestNodeStatusRemovesHookWhenExecutableStopsWorking(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(e.data, heartbeatFile)); !os.IsNotExist(err) {
 		t.Fatalf("heartbeat after failed probe: %v", err)
+	}
+}
+
+func TestNodeRecoversHooksAfterProbeFailure(t *testing.T) {
+	const shortTimeout = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name      string
+		body      string
+		problem   string
+		viaStatus bool
+		timeout   time.Duration
+	}{
+		{name: "refresh/exit status", body: "exit 7", problem: "exit status 7"},
+		{name: "status/killed", body: "kill -KILL $$", problem: "signal: killed", viaStatus: true},
+		{name: "refresh/timeout", body: "exec /bin/sleep 6", problem: "timed out", timeout: shortTimeout},
+		{name: "status/timeout", body: "exec /bin/sleep 6", problem: "timed out", viaStatus: true, timeout: shortTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAgyTestEnv(t, "")
+			bin := workingHookExecutable(t)
+			n, ctx := startProbeTestNode(t, e, bin)
+			claude, agy := filepath.Join(e.claude, "settings.json"), agyHooksPath(e.gemini)
+			heartbeat := filepath.Join(e.data, heartbeatFile)
+			reconcile := func() []dirState {
+				if tc.viaStatus {
+					return probeTestStatus(t, n, ctx)
+				}
+				n.refresh(ctx)
+				n.mu.Lock()
+				defer n.mu.Unlock()
+				return n.check()
+			}
+			assertState := func(dirs []dirState, wantProblem string) {
+				t.Helper()
+				wantInstalled := wantProblem == ""
+				if len(dirs) != 2 {
+					t.Fatalf("want both directories in status, got %d", len(dirs))
+				}
+				for _, dir := range dirs {
+					if dir.Installed != wantInstalled || dir.Error != wantProblem {
+						t.Fatalf("%s: want installed=%t and error %q, got installed=%t and error %q", dir.Dir, wantInstalled, wantProblem, dir.Installed, dir.Error)
+					}
+				}
+				claudeInstalled, agyInstalled := hasHook(claude), hasAgyHook(agy)
+				if claudeInstalled != wantInstalled || agyInstalled != wantInstalled {
+					t.Fatalf("want both settings entries installed=%t, got Claude=%t Antigravity=%t", wantInstalled, claudeInstalled, agyInstalled)
+				}
+				if wantInstalled {
+					if !alive(heartbeat, time.Now()) {
+						t.Fatal("no fresh heartbeat with healthy hooks")
+					}
+				} else if _, err := os.Stat(heartbeat); !os.IsNotExist(err) {
+					t.Fatalf("heartbeat after failed probe: %v", err)
+				}
+			}
+
+			assertState(probeTestStatus(t, n, ctx), "")
+			writeHookExecutable(t, bin, tc.body)
+			n.mu.Lock()
+			n.probeTimeout = tc.timeout
+			n.mu.Unlock()
+			assertState(reconcile(), hookProbeFailed+": "+tc.problem)
+			writeHookExecutable(t, bin, "exit 0")
+			n.mu.Lock()
+			n.probeTimeout = 0
+			n.mu.Unlock()
+			assertState(reconcile(), "")
+		})
 	}
 }
 
