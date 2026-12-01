@@ -35,6 +35,9 @@ func TestOKXResilienceMixedWatchlist(t *testing.T) {
 	var slow atomic.Bool
 	var slowRequests atomic.Int32
 	o := newOKX(okxBase)
+	start := time.Now()
+	var elapsed atomic.Int64
+	o.clock = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
 	o.http.Timeout = 4 * time.Second
 	o.http.Transport = marketsRoundTripper(func(r *http.Request) (*http.Response, error) {
 		if slow.Load() {
@@ -78,6 +81,7 @@ func TestOKXResilienceMixedWatchlist(t *testing.T) {
 		t.Fatalf("initial watchlist was not loaded:\n%s", initial)
 	}
 	before := stockRequests.Load()
+	elapsed.Store(int64(max(quotesFor, alertsFresh)))
 	slow.Store(true)
 
 	type actionResult struct {
@@ -161,14 +165,14 @@ func TestOKXResilienceMixedWatchlist(t *testing.T) {
 		t.Fatalf("two views should share one read of BTC and SOL, got %d requests", slowRequests.Load())
 	}
 	if _, err := p.toolQuote(t.Context(), []string{"okx:BTC-USDT"}); err == nil {
-		t.Error("the tool accepted a cached price during the outage")
+		t.Error("the tool accepted a stale price during the outage")
 	}
 	if err := p.alerts.add(Alert{ID: "outage", Ref: "okx:BTC-USDT", Kind: "above", Value: 49000}); err != nil {
 		t.Fatal(err)
 	}
 	p.checkAlerts(t.Context(), alertsFresh)
 	if p.alerts.all()[0].Met != nil {
-		t.Error("a cached quote triggered a price alert")
+		t.Error("a stale quote triggered a price alert")
 	}
 	render(t, p, "", 5)
 	st, _ := p.cStatus(t.Context(), nil, nil)
@@ -183,6 +187,9 @@ func TestOKXResilienceTimeoutBackoff(t *testing.T) {
 	o.http.Timeout = 100 * time.Millisecond
 	o.http.Transport = marketsRoundTripper(func(r *http.Request) (*http.Response, error) {
 		requests.Add(1)
+		if r.URL.Path == "/api/v5/market/tickers" {
+			return marketsResponse(http.StatusOK, `{"code":"0","data":[]}`), nil
+		}
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	})
@@ -193,11 +200,122 @@ func TestOKXResilienceTimeoutBackoff(t *testing.T) {
 	if _, err := o.Quote(ctx, "SOL-USDT", 0); err == nil {
 		t.Fatal("expected the previous provider failure")
 	}
-	if _, err := o.Search(ctx, "BTC", 5, 0); err == nil {
-		t.Fatal("expected the previous provider failure on the bulk endpoint")
-	}
 	if got := requests.Load(); got != 1 {
-		t.Fatalf("OKX was called %d times during backoff, want 1", got)
+		t.Fatalf("the ticker endpoint was called %d times during backoff, want 1", got)
+	}
+	if _, err := o.Search(ctx, "BTC", 5, 0); err != nil {
+		t.Fatalf("a ticker timeout should not block the bulk ticker endpoint: %v", err)
+	}
+}
+
+func TestOKXResilienceCandlesBackoff(t *testing.T) {
+	at := time.Now()
+	o := newOKX(okxBase)
+	o.clock = func() time.Time { return at }
+	var tickerRequests, candleRequests int
+	o.http.Transport = marketsRoundTripper(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/v5/market/ticker":
+			tickerRequests++
+			id := r.URL.Query().Get("instId")
+			last := "50000"
+			if id == "ETH-USDT" {
+				last = "2900"
+			}
+			body := `{"code":"0","data":[` + tickerJSON(id, "SPOT", last, last) + `]}`
+			return marketsResponse(http.StatusOK, body), nil
+		case "/api/v5/market/candles":
+			candleRequests++
+			return marketsResponse(http.StatusBadGateway, ""), nil
+		default:
+			t.Errorf("unexpected OKX path: %s", r.URL.Path)
+			return marketsResponse(http.StatusNotFound, ""), nil
+		}
+	})
+	var logs int
+	p := newPlugin(func(string, ...any) { logs++ })
+	p.srcs = sources{o}
+	ctx := t.Context()
+	btc, eth := Ref{"okx", "BTC-USDT"}, Ref{"okx", "ETH-USDT"}
+	if q, err := p.quote(ctx, btc); err != nil || q.Last != 50000 {
+		t.Fatalf("could not cache the BTC quote: %+v, %v", q, err)
+	}
+	_, outage := p.candles(ctx, eth, "1H", 10)
+	if outage == nil || !strings.Contains(outage.Error(), "502") {
+		t.Fatalf("expected a candle outage, got %v", outage)
+	}
+	if q, err := p.quote(ctx, btc); err != nil || q.Last != 50000 || tickerRequests != 1 {
+		t.Errorf("fresh BTC quote during candle outage: %+v, %v, %d ticker requests", q, err, tickerRequests)
+	}
+	if q, err := p.quote(ctx, eth); err != nil || q.Last != 2900 || tickerRequests != 2 {
+		t.Errorf("live ETH quote during candle outage: %+v, %v, %d ticker requests", q, err, tickerRequests)
+	}
+	requireOKXConnectorStatus(t, p, "error", outage.Error())
+	if _, err := p.candles(ctx, eth, "1H", 10); err == nil || !strings.Contains(err.Error(), "502") || candleRequests != 1 || logs != 1 {
+		t.Fatalf("candle backoff: %v, %d candle requests, %d logs", err, candleRequests, logs)
+	}
+	at = at.Add(okxBackoffMin)
+	if q, err := p.quote(ctx, eth); err != nil || q.Last != 2900 || tickerRequests != 3 || candleRequests != 1 {
+		t.Fatalf("quote after the idle candle backoff expired: %+v, %v, %d ticker requests, %d candle requests", q, err, tickerRequests, candleRequests)
+	}
+	requireOKXConnectorStatus(t, p, "ok", "")
+	if _, err := p.candles(ctx, eth, "1H", 10); err == nil || !strings.Contains(err.Error(), "502") || candleRequests != 2 || logs != 2 {
+		t.Fatalf("renewed candle outage: %v, %d candle requests, %d logs", err, candleRequests, logs)
+	}
+	at = at.Add(2*okxBackoffMin - time.Millisecond)
+	if _, err := p.candles(ctx, eth, "1H", 10); err == nil || !strings.Contains(err.Error(), "502") || candleRequests != 2 {
+		t.Fatalf("candle backoff after a second failure: %v, %d candle requests", err, candleRequests)
+	}
+}
+
+func TestOKXResilienceFreshCacheDuringTickerBackoff(t *testing.T) {
+	at := time.Now()
+	o := newOKX(okxBase)
+	o.clock = func() time.Time { return at }
+	var requests int
+	o.http.Transport = marketsRoundTripper(func(r *http.Request) (*http.Response, error) {
+		requests++
+		id := r.URL.Query().Get("instId")
+		if id == "ETH-USDT" {
+			return marketsResponse(http.StatusBadGateway, ""), nil
+		}
+		body := `{"code":"0","data":[` + tickerJSON(id, "SPOT", "50000", "48000") + `]}`
+		return marketsResponse(http.StatusOK, body), nil
+	})
+	p := newPlugin(t.Logf)
+	p.srcs = sources{o}
+	ctx := t.Context()
+	btc, eth, sol := Ref{"okx", "BTC-USDT"}, Ref{"okx", "ETH-USDT"}, Ref{"okx", "SOL-USDT"}
+	if q, err := p.quote(ctx, btc); err != nil || q.Last != 50000 {
+		t.Fatalf("could not cache the BTC quote: %+v, %v", q, err)
+	}
+	_, outage := p.quote(ctx, eth)
+	if outage == nil || !strings.Contains(outage.Error(), "502") {
+		t.Fatalf("expected a ticker outage, got %v", outage)
+	}
+	if q, err := p.quote(ctx, btc); err != nil || q.Last != 50000 || requests != 2 {
+		t.Errorf("fresh BTC quote during ticker backoff: %+v, %v, %d requests", q, err, requests)
+	}
+	requireOKXConnectorStatus(t, p, "error", outage.Error())
+	if _, err := p.quote(ctx, sol); err == nil || !strings.Contains(err.Error(), "502") || requests != 2 {
+		t.Fatalf("uncached SOL quote during ticker backoff: %v, %d requests", err, requests)
+	}
+	at = at.Add(okxBackoffMin)
+	requireOKXConnectorStatus(t, p, "error", outage.Error())
+	if q, err := p.quote(ctx, btc); err != nil || q.Last != 50000 || requests != 3 {
+		t.Fatalf("live BTC quote after ticker backoff: %+v, %v, %d requests", q, err, requests)
+	}
+	requireOKXConnectorStatus(t, p, "ok", "")
+}
+
+func requireOKXConnectorStatus(t *testing.T, p *plugin, state, readError string) {
+	t.Helper()
+	result, err := p.cStatus(t.Context(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.(connectorStatus); got.State != state || got.Error != readError || got.LastSync == nil {
+		t.Fatalf("connector status: %+v, want state %q, error %q and a last sync", got, state, readError)
 	}
 }
 

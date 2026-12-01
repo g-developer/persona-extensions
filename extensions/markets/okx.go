@@ -51,11 +51,15 @@ type okx struct {
 	// missing: when an instrument was last found not to exist, so a watchlist keeping one does not ask every time
 	missing map[string]time.Time
 
+	backoffs map[string]okxBackoff
+	viewRead *okxViewRead
+}
+
+type okxBackoff struct {
 	retryAt    time.Time
 	retryDelay time.Duration
 	retryErr   error
 	retryEpoch uint64
-	viewRead   *okxViewRead
 }
 
 type cached struct {
@@ -81,7 +85,14 @@ func newOKX(base string) *okx {
 			return nil
 		},
 	}
-	return &okx{base: base, http: client, clock: time.Now, cache: map[string]cached{}, missing: map[string]time.Time{}}
+	return &okx{
+		base:     base,
+		http:     client,
+		clock:    time.Now,
+		cache:    map[string]cached{},
+		missing:  map[string]time.Time{},
+		backoffs: map[string]okxBackoff{},
+	}
 }
 
 type okxUnavailable struct{ error }
@@ -95,16 +106,15 @@ func (o *okx) get(ctx context.Context, path string, fresh time.Duration, dst any
 	}
 	o.mu.Lock()
 	at := o.clock()
-	if at.Before(o.retryAt) {
-		err := o.retryErr
+	if c, ok := o.cache[path]; ok && fresh > 0 && at.Sub(c.at) < fresh {
 		o.mu.Unlock()
-		return err
-	}
-	epoch, delay := o.retryEpoch, o.retryDelay
-	c, ok := o.cache[path]
-	o.mu.Unlock()
-	if ok && fresh > 0 && at.Sub(c.at) < fresh {
 		return decodeOKX(c.body, dst)
+	}
+	endpoint, _, _ := strings.Cut(path, "?")
+	backoff := o.backoffs[endpoint]
+	o.mu.Unlock()
+	if backoff.retryErr != nil && at.Before(backoff.retryAt) {
+		return backoff.retryErr
 	}
 	data, err := o.fetch(ctx, path)
 	if ctx.Err() != nil {
@@ -116,17 +126,18 @@ func (o *okx) get(ctx context.Context, path string, fresh time.Duration, dst any
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	at = o.clock()
-	// The first failure advances the epoch so neither a late success nor another failure can overwrite it.
-	if o.retryEpoch == epoch {
+	// 同一接口的首个失败推进代际。若成功先返回，同代晚到的失败仍使用请求开始时的延迟。
+	if o.backoffs[endpoint].retryEpoch == backoff.retryEpoch {
 		var unavailable okxUnavailable
 		switch {
 		case errors.As(err, &unavailable), errors.Is(err, ErrRateLimited):
-			o.retryEpoch++
-			o.retryDelay = min(max(2*delay, okxBackoffMin), okxBackoffMax)
-			o.retryAt, o.retryErr = at.Add(o.retryDelay), err
+			backoff.retryEpoch++
+			backoff.retryDelay = min(max(2*backoff.retryDelay, okxBackoffMin), okxBackoffMax)
+			backoff.retryAt, backoff.retryErr = at.Add(backoff.retryDelay), err
 		default:
-			o.retryAt, o.retryDelay, o.retryErr = time.Time{}, 0, nil
+			backoff = okxBackoff{retryEpoch: backoff.retryEpoch}
 		}
+		o.backoffs[endpoint] = backoff
 	}
 	if err != nil {
 		return err
@@ -147,7 +158,13 @@ func (o *okx) get(ctx context.Context, path string, fresh time.Duration, dst any
 func (o *okx) hasRetryError() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.retryErr != nil
+	at := o.clock()
+	for _, backoff := range o.backoffs {
+		if backoff.retryErr != nil && at.Before(backoff.retryAt) {
+			return true
+		}
+	}
+	return false
 }
 
 func decodeOKX(data json.RawMessage, dst any) error {
