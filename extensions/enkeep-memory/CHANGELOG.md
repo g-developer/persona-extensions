@@ -1,5 +1,87 @@
 # enkeep-memory changelog
 
+## 0.6.2
+
+- **One correction counts as one violation.** A correction the extraction split into several L0 entries (a work
+  and a life copy of the same message) was counted once per entry, so a rule could read 3 violations on 2 days and
+  reach `[硬]` on 2 real ones, and one correction inside 14 days could count as 2. Violations are now identified by
+  `(day, normalized quote)` (by ID when the quote is empty): recording, merging rules, the 14-day window, the `[硬]`
+  criterion and the exported violation count all count each one once, while different corrections on the same day
+  still count separately. Ledgers stored before this read right as they are, and `migrate-v06` rewrites their
+  duplicate events and counts (`violation_duplicates_dropped` in its report).
+- **Offline evaluator day slices without hindsight.** `collab-run` and `people-delivery` slice the ledger and state
+  before each incident day; four leaks are closed: a rule first seen after the day no longer enters through an
+  older supporting L0 entry (and its `first_seen` is never rewritten), undated scene types and the promotion basis
+  are recounted from the sliced state, an evidence_auto promotion confirmed after the day is proposed on that day,
+  and a violation after the day no longer counts through a bare L0 ID older than the day. Production code paths are
+  unchanged by this part.
+
+## 0.6.1
+
+- **A model portrait is never downgraded.** Start-up, a hot swap and every snapshot's deterministic light refresh
+  rebuilt `portrait.json` and, once its basis hash no longer matched the stored one (as after an upgrade or a ledger
+  change), saved the deterministic build over the model-polished portrait, losing its confirmed claims, anti-misread
+  guardrails and `bio_overview`. A deterministic result (light refresh, forced refresh, or a skipped or failed model
+  pass) is now merged into an existing `mode=model` portrait instead: it keeps `mode=model`, the model's overview and
+  summaries and every confirmed claim and guardrail the owner has not rejected since, adds what the build found new,
+  and keeps the model's basis hash so the next model refresh still polishes again. A second refresh on the same basis
+  writes nothing. Start-up only seeds a portrait when `portrait.json` is missing, and an unreadable `portrait.json` is
+  left as it is rather than overwritten.
+- **`enkeep-memory portrait-refresh -state <copy>`.** Runs the start-up portrait steps offline with no model call
+  (`-times 2` for a second hot swap) and prints mode and counts before and after, for checking a data copy.
+- **Recency window for the cumulative `[硬]` criterion.** Violation escalation to `[硬]` still fires on 2 violations
+  within 14 days; the cumulative criterion (3 violations across 2 days) now also needs the latest violation on or
+  before the evaluation day to be at most 60 days old, so a rule that has stayed quiet for longer keeps its plain
+  active status. The online accounting path, the promotion engine (and so `migrate-v06` and the shadow manifest),
+  the ledger page and the offline evaluator's day slices share the one criterion, and violations after the
+  evaluation day never count toward its recency.
+- Includes the 0.6.0 PR-5 to PR-7 fixes (people delivery reads every page, collab recall over the hub's complete
+  read, `-promote-mode` for offline exports, Band 0 ledger rules on memory.entries).
+
+## 0.6.0
+
+- **Unified v0.6 memory architecture (PR-0 to PR-4).** Forward-compatible types and offline memory tiers,
+  the 11-07 tiered promotion engine with unified idempotent backfill, portrait lineage dedup with shared
+  rejection tombstones and read-only derived aliases, the elastic standing allocator with the managed-rulebook
+  dedup gate, and ExitTrace lineage penetration.
+- **`standing_auto_promote` shadow switch (default `shadow`).** In shadow mode automatic standing promotion,
+  automatic `[硬]` escalation and new Band 0 hot-slot rules are recorded in the shadow promotion manifest only;
+  `active` lets rules that pass every safety gate take effect. `ENKEEP_STANDING_AUTO_PROMOTE` overrides the setting; a
+  settings change applies at once and drops the cached resident extras. In shadow mode an automatic rule no longer
+  reaches Band 0 through its 14-day violation count alone.
+- **`enkeep-memory migrate-v06`.** `-dry` (optionally keeping the migrated copy in `-out-dir`), `-apply` (atomic,
+  idempotent: a second run writes nothing) and `-rollback`, which reverts to 0.5.4 semantics without losing data:
+  it strips every v0.6-only field, reverts automatic promotions by `PromotionBasis.Method` and
+  `violation_promoted` escalations, keeps legacy `memory_class = ops_runbook` for `env_procedure` /
+  `workflow_policy`, and keeps every entry, event, user edit and lineage tombstone written after the migration.
+  `-dry` and `-apply` export the shadow promotion manifest with the Stage A summary.
+- **Ledger page.** Each rule shows its promotion basis (ISO weeks, scene types, non-S6 quotes, source);
+  user/seed `[硬]` and `[硬·再犯升格]` (`violation_promoted`) get distinct badges, the latter with a one-tap
+  step-down; the ledger and health pages show the shadow mode state and how many rules wait in the shadow manifest.
+- **Rulebook write policies.** The `enkeep` connector declares `write_policies` for `enkeep_rule_upsert`,
+  `enkeep_rule_import` and `enkeep_rule_retire` (`reversible`, `resource_arg: "rulebook"`, `ledger: "rulebook"`),
+  so the hub runs a rulebook writer's call without a phone card. Hubs read manifests strictly, so the minimum hub
+  build moves to one that knows `write_policies`.
+- **One `[硬]` tier per pass.** Automatic `[硬]` escalation applies only to rules that were already active when the
+  promotion pass began; a rule Scheme A promotes to standing in the same pass is listed in the shadow manifest as
+  blocked (`promoted_to_standing_this_pass`) and may escalate on a later pass. Shadow and active modes now list the
+  same `[硬]` escalations.
+- **`hardeval people-delivery` follows the hub's recall path.** The people delivery check reads every
+  `memory.entries` page (as the hub's complete read does) and ranks decisions_query recall the hub's way, instead of
+  matching against page 1 only, where objective `person:fact:<id>` items ranked below page 1 were never found.
+- **`hardeval collab-run` decisions-query-sim arm follows the hub's recall path too.** The arm recalls over the hub's
+  complete read of `memory.entries` with the hub's ranking and 3,072 B text budget instead of matching page 1; the
+  complete read is built once per budget and day and reused across that day's incidents and repeats. The `none`,
+  `resident` and `scatter` arms are unchanged.
+- **Offline exports follow the configured promotion policy.** `hardeval collab-run`, `hardeval people-delivery` and
+  `review-bundle` take `-promote-mode shadow|active` (default `ENKEEP_STANDING_AUTO_PROMOTE`, else `shadow`) and
+  project the ledger with the day's state the way the resident exit does, instead of always using shadow without
+  state, which hid Scheme A standing and Band 0 `[热]` rules in active mode. Time-sliced evaluations drop hydrated
+  and observed weeks at or after the cutoff. Portrait builds also pass the state to the ledger projection.
+- **Band 0 `[热]` ledger rules reach `memory.entries`.** A proposed rule the resident compiler admits to the hot
+  slot (active mode only) is now marked standing on the page the hub reads; before, only active and hard ledger
+  rules could be, so a hot-slot correction was compiled but never delivered.
+
 ## 0.5.4
 
 - **Managed rulebook batch job queue and single-call bulk import tool (zero new hub permissions).**

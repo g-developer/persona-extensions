@@ -236,12 +236,12 @@ func IsFocusContact(c *Contact) bool {
 func DefaultClockKind(kind string, facet Facet, memClass MemoryClass) ClockKind {
 	k := strings.ToLower(strings.TrimSpace(kind))
 
-	// Explicit ephemeral, ops-runbook, or unconfirmed hypothesis markers always take Clock C.
-	if memClass == ClassEphemeral || memClass == ClassOpsRunbook {
+	// Explicit ephemeral, ops-runbook, env-procedure, or unconfirmed hypothesis markers always take Clock C.
+	if memClass == ClassEphemeral || memClass == ClassOpsRunbook || memClass == ClassEnvProcedure {
 		return ClockEphemeral
 	}
 	switch k {
-	case "ephemeral", "ops_runbook", "runbook", "status", "hypothesis", "inferred":
+	case "ephemeral", "ops_runbook", "env_procedure", "runbook", "status", "hypothesis", "inferred":
 		return ClockEphemeral
 	}
 
@@ -416,6 +416,15 @@ type ResidentLedgerItem struct {
 	LastEvidenceAt  string   `json:"last_evidence_at,omitempty"`  // YYYY-MM-DD or RFC 3339
 	LastViolationAt string   `json:"last_violation_at,omitempty"` // YYYY-MM-DD or RFC 3339
 	UserEdited      bool     `json:"user_edited,omitempty"`       // T0 user-edited wording lock
+
+	// v0.6 standing qualification, Band 0 hot-slot, conflict, and ranking metadata (all omitempty).
+	StandingDisqualified bool    `json:"standing_disqualified,omitempty"` // I-1: legacy StatusActive failing Scheme A (stays recall/hot-slot only)
+	HotSlotEligible      bool    `json:"hot_slot_eligible,omitempty"`     // I-2/I-3: 7-day Band 0 high-start correction passing all safety & shadow gates
+	RankScore            float64 `json:"rank_score,omitempty"`            // 11-07 tie-breaking rank score (never a promotion threshold)
+	PermissionPolarity   string  `json:"permission_polarity,omitempty"`   // grant_or_relax | restrict_or_verify | neutral
+	SupersedesRuleID     string  `json:"supersedes_rule_id,omitempty"`    // 11-07 conflict-winner chain
+	DemotedByConflict    bool    `json:"demoted_by_conflict,omitempty"`   // loser in 11-07 conflict resolution
+	MemoryClassV06       string  `json:"memory_class_v06,omitempty"`      // universal_contract | workflow_policy | env_procedure | ephemeral
 }
 
 // EffectiveText returns the curated compact wording when present, falling back to full Text.
@@ -498,22 +507,23 @@ type PortraitExportView struct {
 // objective Facts/Commitments/Advice feed person:fact:<id> (general), while PortraitSummary, Inferred,
 // UserEvals, and attributed ReportedMentions feed person:portrait:<id> (relationships scene-gated).
 type PersonPortraitExport struct {
-	Person           string   `json:"person"` // "person:<id>"
-	Name             string   `json:"name"`
-	Aliases          []string `json:"aliases,omitempty"`
-	PortraitTier     string   `json:"portrait_tier,omitempty"` // focus | standard | normal | excluded
-	LocalOnly        bool     `json:"local_only,omitempty"`
-	Subjects         []string `json:"subjects,omitempty"`
-	PortraitSummary  string   `json:"portrait_summary,omitempty"`
-	Facts            []string `json:"facts,omitempty"`
-	Commitments      []string `json:"commitments,omitempty"`
-	Advice           string   `json:"advice,omitempty"`
-	Inferred         []string `json:"inferred,omitempty"`
-	UserEvals        []string `json:"user_evals,omitempty"`
-	ReportedMentions []string `json:"reported_mentions,omitempty"` // carries explicit speaker attribution
-	EvidenceIDs      []string `json:"evidence_ids,omitempty"`
-	OriginSpace      string   `json:"origin_space,omitempty"`
-	UpdatedAt        string   `json:"updated_at,omitempty"`
+	Person           string         `json:"person"` // "person:<id>"
+	Name             string         `json:"name"`
+	Aliases          []string       `json:"aliases,omitempty"`
+	DerivedAliases   []DerivedAlias `json:"derived_aliases,omitempty"` // read-only graph aliases for Subjects matching only
+	PortraitTier     string         `json:"portrait_tier,omitempty"`   // focus | standard | normal | excluded
+	LocalOnly        bool           `json:"local_only,omitempty"`
+	Subjects         []string       `json:"subjects,omitempty"`
+	PortraitSummary  string         `json:"portrait_summary,omitempty"`
+	Facts            []string       `json:"facts,omitempty"`
+	Commitments      []string       `json:"commitments,omitempty"`
+	Advice           string         `json:"advice,omitempty"`
+	Inferred         []string       `json:"inferred,omitempty"`
+	UserEvals        []string       `json:"user_evals,omitempty"`
+	ReportedMentions []string       `json:"reported_mentions,omitempty"` // carries explicit speaker attribution
+	EvidenceIDs      []string       `json:"evidence_ids,omitempty"`
+	OriginSpace      string         `json:"origin_space,omitempty"`
+	UpdatedAt        string         `json:"updated_at,omitempty"`
 }
 
 // ExitTrace disposition and exclusion reason constants (v0.5 §6.1).
