@@ -31,8 +31,30 @@ func (m MachineSlot) matches(name string) bool {
 	return name == "" || strings.EqualFold(m.Name, name) || strings.EqualFold(m.Title, name)
 }
 
-func (m MachineSlot) isHealthyAlternate(requiredMachine, failedMachine string) bool {
-	return m.Name != failedMachine && m.Online && !m.Degraded && m.MaxSlots > 0 && m.matches(strings.TrimSpace(requiredMachine))
+func (m MachineSlot) isHealthyAlternate(requiredMachine, failedMachine string, scopeGlobalDegraded bool) bool {
+	if scopeGlobalDegraded && m.Degraded {
+		return false
+	}
+	return m.Name != failedMachine && m.Online && m.MaxSlots > 0 && m.matches(strings.TrimSpace(requiredMachine))
+}
+
+func taskUsesGlobalDefaultLauncher(t *Task) bool {
+	if t == nil {
+		return true
+	}
+	return effectiveAgentType(t.AgentType) == AgentClaude && strings.TrimSpace(t.Launcher) == ""
+}
+
+func machineExcludedByRepoError(t *Task, machineName string) bool {
+	if t == nil {
+		return false
+	}
+	for _, att := range t.Attempts {
+		if att.State == StateFailed && att.ErrorClass == "machine_repo_error" && att.Machine == machineName {
+			return true
+		}
+	}
+	return false
 }
 
 // FreeSlots returns the number of unoccupied slots on an online machine.
@@ -129,8 +151,9 @@ func (q *Queue) offlineRetryAlternates(t *Task, failedMachine string, now time.T
 	defer q.mu.RUnlock()
 	cooling := q.coolingHookHostsLocked(now)
 	runtime := effectiveAgentType(t.AgentType)
+	scopeDegraded := taskUsesGlobalDefaultLauncher(t)
 	return slices.DeleteFunc(q.machinesLocked(), func(m MachineSlot) bool {
-		return !m.isHealthyAlternate(t.Machine, failedMachine) || m.FreeSlots() <= 0 || cooling[hookHost{m.Name, runtime}]
+		return !m.isHealthyAlternate(t.Machine, failedMachine, scopeDegraded) || m.FreeSlots() <= 0 || cooling[hookHost{m.Name, runtime}] || machineExcludedByRepoError(t, m.Name)
 	})
 }
 
@@ -467,28 +490,29 @@ func (q *Queue) coolingHookHostsLocked(now time.Time) map[hookHost]bool {
 }
 
 func pickTaskMachineSlot(machines []MachineSlot, t *Task, cooling map[hookHost]bool, lastDispatched map[string]time.Time, launcherReady func(*Task, MachineSlot) bool) (int, string) {
+	scopeDegraded := taskUsesGlobalDefaultLauncher(t)
 	if t.FailureReason != "machine_offline" || len(t.Attempts) == 0 {
-		return pickMachineSlot(machines, t, cooling, lastDispatched)
+		return pickMachineSlotWhere(machines, t, cooling, lastDispatched, nil, launcherReady, scopeDegraded)
 	}
 	failedMachine := t.Attempts[len(t.Attempts)-1].Machine
 	runtime := effectiveAgentType(t.AgentType)
 	healthy := func(m MachineSlot) bool {
-		return !m.Degraded && (launcherReady == nil || launcherReady(t, m))
+		return (!scopeDegraded || !m.Degraded) && !machineExcludedByRepoError(t, m.Name) && (launcherReady == nil || launcherReady(t, m))
 	}
 	alternate := func(m MachineSlot) bool {
-		return m.isHealthyAlternate(t.Machine, failedMachine) && !cooling[hookHost{m.Name, runtime}] && healthy(m)
+		return m.isHealthyAlternate(t.Machine, failedMachine, scopeDegraded) && !cooling[hookHost{m.Name, runtime}] && healthy(m)
 	}
 	if slices.ContainsFunc(machines, alternate) {
-		return pickMachineSlotWhere(machines, t, cooling, lastDispatched, alternate)
+		return pickMachineSlotWhere(machines, t, cooling, lastDispatched, alternate, launcherReady, scopeDegraded)
 	}
-	return pickMachineSlotWhere(machines, t, cooling, lastDispatched, healthy)
+	return pickMachineSlotWhere(machines, t, cooling, lastDispatched, healthy, launcherReady, scopeDegraded)
 }
 
 func pickMachineSlot(machines []MachineSlot, t *Task, cooling map[hookHost]bool, lastDispatched map[string]time.Time) (int, string) {
-	return pickMachineSlotWhere(machines, t, cooling, lastDispatched, nil)
+	return pickMachineSlotWhere(machines, t, cooling, lastDispatched, nil, nil, taskUsesGlobalDefaultLauncher(t))
 }
 
-func pickMachineSlotWhere(machines []MachineSlot, t *Task, cooling map[hookHost]bool, lastDispatched map[string]time.Time, allowed func(MachineSlot) bool) (int, string) {
+func pickMachineSlotWhere(machines []MachineSlot, t *Task, cooling map[hookHost]bool, lastDispatched map[string]time.Time, allowed func(MachineSlot) bool, launcherReady func(*Task, MachineSlot) bool, scopeDegraded bool) (int, string) {
 	reqName := strings.TrimSpace(t.Machine)
 	runtime := effectiveAgentType(t.AgentType)
 	bestIdx := -1
@@ -498,6 +522,8 @@ func pickMachineSlotWhere(machines []MachineSlot, t *Task, cooling map[hookHost]
 	foundOnline := false
 	foundHealthy := false
 	foundUsable := false
+	foundRepoEligible := false
+	foundReachable := false
 
 	for i, m := range machines {
 		if !m.matches(reqName) {
@@ -512,17 +538,26 @@ func pickMachineSlotWhere(machines []MachineSlot, t *Task, cooling map[hookHost]
 			continue
 		}
 		foundUsable = true
+		if machineExcludedByRepoError(t, m.Name) {
+			continue
+		}
+		foundRepoEligible = true
 		if allowed != nil && !allowed(m) {
 			continue
 		}
-		if !m.Degraded && m.MaxSlots > 0 {
+		if launcherReady != nil && !launcherReady(t, m) {
+			continue
+		}
+		foundReachable = true
+		mDegraded := scopeDegraded && m.Degraded
+		if !mDegraded && m.MaxSlots > 0 {
 			foundHealthy = true
 		}
 		if m.FreeSlots() <= 0 {
 			continue
 		}
 		penalty := m.LoadRatio()
-		if m.Degraded {
+		if mDegraded {
 			penalty += 10.0
 		}
 		for _, att := range t.Attempts {
@@ -537,13 +572,13 @@ func pickMachineSlotWhere(machines []MachineSlot, t *Task, cooling map[hookHost]
 		if worker := t.LastFailedWorker; worker != "" && (strings.EqualFold(m.Name, worker) || strings.HasPrefix(strings.ToLower(worker), strings.ToLower(m.Name)+":")) {
 			penalty += 0.35
 		}
-		if bestIdx < 0 || preferMachineSlot(m, machines[bestIdx], penalty, bestPenalty, lastDispatched) {
+		if bestIdx < 0 || preferMachineSlotWhere(m, machines[bestIdx], penalty, bestPenalty, lastDispatched, scopeDegraded) {
 			bestPenalty = penalty
 			bestIdx = i
 		}
 	}
 
-	if bestIdx >= 0 && (!foundHealthy || !machines[bestIdx].Degraded) {
+	if bestIdx >= 0 && (!foundHealthy || !(scopeDegraded && machines[bestIdx].Degraded)) {
 		return bestIdx, ""
 	}
 	if reqName != "" && !foundMachine {
@@ -558,13 +593,21 @@ func pickMachineSlotWhere(machines []MachineSlot, t *Task, cooling map[hookHost]
 	if !foundUsable {
 		return -1, "host_hook_cooldown"
 	}
+	if !foundRepoEligible {
+		return -1, "no_repo_eligible_machine"
+	}
+	if !foundReachable {
+		return -1, "no_reachable_launcher"
+	}
 	return -1, "no_free_machine_slots"
 }
 
-func preferMachineSlot(m, best MachineSlot, penalty, bestPenalty float64, lastDispatched map[string]time.Time) bool {
+func preferMachineSlotWhere(m, best MachineSlot, penalty, bestPenalty float64, lastDispatched map[string]time.Time, scopeDegraded bool) bool {
 	// 失败权重可累加超过 10，健康状态仍优先。
-	if m.Degraded != best.Degraded {
-		return !m.Degraded
+	mDeg := scopeDegraded && m.Degraded
+	bDeg := scopeDegraded && best.Degraded
+	if mDeg != bDeg {
+		return !mDeg
 	}
 	if math.Abs(penalty-bestPenalty) >= 1e-9 {
 		return penalty < bestPenalty
@@ -601,7 +644,7 @@ func (q *Queue) dispatchNext(maxCount int, now time.Time, launcherReady func(*Ta
 			break
 		}
 		workerID := fmt.Sprintf("%s:worker-%s", cand.TargetMachine, cand.EffectiveTier)
-		t, att, err := q.LeaseTask(cand.TaskID, workerID, cand.TargetMachine, now)
+		t, att, err := q.leaseTaskForTier(cand.TaskID, workerID, cand.TargetMachine, cand.EffectiveTier, now)
 		if err != nil {
 			continue
 		}

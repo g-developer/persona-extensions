@@ -2925,3 +2925,176 @@ func TestReadonlyEmptyReplyFailsInsteadOfPassingAcceptance(t *testing.T) {
 		t.Fatalf("expected retry with substantive reply to pass, got %s %s", got.State, got.Verdict)
 	}
 }
+
+type perMachineNodes struct {
+	base nodeCaller
+	fail func(machine, method string) error
+}
+
+func (p *perMachineNodes) Call(ctx context.Context, machine, method string, params, out any) error {
+	if p.fail != nil {
+		if err := p.fail(machine, method); err != nil {
+			return err
+		}
+	}
+	return p.base.Call(ctx, machine, method, params, out)
+}
+
+func TestLauncherProbeTimeoutCachedAsUnreachable(t *testing.T) {
+	r := newRig(t)
+	r.nodes.fail["ats.probe_launcher"] = errors.New("context deadline exceeded")
+	st := r.d.launcherProbe(context.Background(), testMachine, "magpie-nas-claude", true)
+	if st.reachable || !strings.Contains(st.err, "probe timeout") {
+		t.Fatalf("expected timeout probe to mark launcher unreachable, got %+v", st)
+	}
+
+	// Within launcherProbeTTL, negative cache holds even if fail is cleared.
+	delete(r.nodes.fail, "ats.probe_launcher")
+	r.now = r.now.Add(10 * time.Second)
+	st = r.d.launcherProbe(context.Background(), testMachine, "magpie-nas-claude", true)
+	if st.reachable {
+		t.Fatalf("expected cached unreachable within TTL, got %+v", st)
+	}
+
+	// After TTL, unknown method (legacy node) stays compatible/reachable without negative cache.
+	r.now = r.now.Add(launcherProbeTTL)
+	r.nodes.fail["ats.probe_launcher"] = errors.New("unknown method: ats.probe_launcher")
+	st = r.d.launcherProbe(context.Background(), testMachine, "magpie-nas-claude", true)
+	if !st.reachable {
+		t.Fatalf("expected unknown method to stay reachable, got %+v", st)
+	}
+}
+
+func TestPrepareMachineRepoErrorFailsOverToAlternateMachine(t *testing.T) {
+	r := newRig(t)
+	r.hub.machines = []hubMachine{
+		{ID: "m1", Name: "M1", Online: true},
+		{ID: "m4", Name: "M4", Online: true},
+	}
+	r.cfg.Machines = []string{"m1", "m4"}
+	if err := r.q.SetMachines([]MachineSlot{
+		{Name: "m1", Title: "M1", Online: true, MaxSlots: 1},
+		{Name: "m4", Title: "M4", Online: true, MaxSlots: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.d.nodes = &perMachineNodes{
+		base: r.nodes,
+		fail: func(machine, method string) error {
+			if machine == "m1" && method == "ats.prepare" {
+				return errors.New("repo_missing: /srv/missing/repo")
+			}
+			return nil
+		},
+	}
+
+	task := r.enqueue(EnqueueInput{Title: "Repo failover"})
+	r.tick()
+
+	got := r.task(task.ID)
+	if got.State != StateQueued || got.FailureReason != "machine_repo_error" || got.AttemptNo != 1 {
+		t.Fatalf("expected machine_repo_error failover after m1 prepare error, got state=%s reason=%q attempt=%d", got.State, got.FailureReason, got.AttemptNo)
+	}
+
+	r.tick()
+	got = r.task(task.ID)
+	if got.State != StateRunning || got.Exec == nil || got.Exec.MachineID != "m4" {
+		t.Fatalf("expected attempt 2 to run on m4, got state=%s exec=%+v", got.State, got.Exec)
+	}
+}
+
+func TestEffectiveTierPropagatedToAttempt(t *testing.T) {
+	q := newSchedulerTestQueue(t, 1)
+	if err := q.SetQuotaStatus(QuotaStatus{
+		Provider:     "test",
+		RemainingPct: 12,
+		TierRemainingPct: map[string]float64{
+			TierStrong:   10,
+			TierStandard: 50,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task := mustEnqueue(t, q, EnqueueInput{
+		Title:      "Downgraded tier attempt",
+		Priority:   PriorityP1,
+		Difficulty: DifficultyHard,
+	})
+	plan := q.PlanSchedule(testStart)
+	if len(plan.AdmittedCandidates) != 1 || plan.AdmittedCandidates[0].EffectiveTier != TierStandard {
+		t.Fatalf("expected EffectiveTier downgrade to standard, got %+v", plan.AdmittedCandidates)
+	}
+	_, atts, _, err := q.DispatchNext(1, testStart)
+	if err != nil || len(atts) != 1 {
+		t.Fatalf("DispatchNext: %v %v", atts, err)
+	}
+	if atts[0].TaskID != task.ID || atts[0].ModelTier != TierStandard {
+		t.Fatalf("attempt ModelTier = %q, want %q", atts[0].ModelTier, TierStandard)
+	}
+}
+
+func TestReadonlyDirtyFailsVerification(t *testing.T) {
+	r := newRig(t)
+	zero := 0
+	task := r.enqueue(EnqueueInput{
+		Title:             "Readonly dirty worktree guard",
+		PermissionProfile: PermissionReadonly,
+		AcceptanceCommand: "true",
+		MaxRetries:        &zero,
+	})
+	r.tick()
+	wt := r.task(task.ID).Exec.Worktree
+	if err := os.WriteFile(filepath.Join(wt, "README.md"), []byte("unauthorized edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.hub.turnEnds("session-1", "u1", "Checked everything.")
+	r.tick()
+	r.tick()
+	r.waitAccepted(task.ID, 1)
+	r.tick()
+
+	got := r.task(task.ID)
+	if got.State != StateFailed || got.Verdict != VerdictFail || got.FailureReason != "readonly_dirty" {
+		t.Fatalf("expected readonly_dirty failure, got state=%s verdict=%s reason=%q", got.State, got.Verdict, got.FailureReason)
+	}
+}
+
+func TestWatchStartingTimeout(t *testing.T) {
+	r := newRig(t)
+	zero := 0
+	task := r.enqueue(EnqueueInput{Title: "Starting timeout", MaxRetries: &zero})
+	r.tick()
+	r.hub.set("session-1", func(s *hubSession) {
+		s.Starting = true
+	})
+	r.now = r.now.Add(startingTimeout + time.Second)
+	r.tick()
+
+	got := r.task(task.ID)
+	if got.State != StateFailed || got.FailureReason != "infra_error" || !strings.Contains(got.Reports[0].Message, "启动超时") {
+		t.Fatalf("expected starting timeout failure, got state=%s reason=%q reports=%+v", got.State, got.FailureReason, got.Reports)
+	}
+}
+
+func TestEmptyCloseoutOnlyReplyRejected(t *testing.T) {
+	r := newRig(t)
+	zero := 0
+	task := r.enqueue(EnqueueInput{
+		Title:             "Closeout-only empty reply",
+		PermissionProfile: PermissionReadonly,
+		AcceptanceCommand: "true",
+		MaxRetries:        &zero,
+	})
+	r.tick()
+	r.hub.turnEnds("session-1", "u1", "  <closeout>done</closeout>  \n")
+	r.tick()
+	r.tick()
+
+	got := r.task(task.ID)
+	if slices.Contains(r.nodes.calls, "ats.accept") {
+		t.Fatalf("closeout-only reply reached acceptance: calls=%v", r.nodes.calls)
+	}
+	if got.State != StateFailed || got.FailureReason != "empty_reply" {
+		t.Fatalf("expected empty_reply failure, got state=%s reason=%q", got.State, got.FailureReason)
+	}
+}

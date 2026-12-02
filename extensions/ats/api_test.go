@@ -1350,3 +1350,79 @@ func TestListGoesOnInPages(t *testing.T) {
 		}
 	}
 }
+
+func TestEnqueueRejectsUnknownMachineAndNormalizesAgyLauncher(t *testing.T) {
+	a := newTestApp(t)
+	if err := a.queue.SetMachines([]MachineSlot{
+		{Name: "m1", Title: "M1", Online: true, MaxSlots: 2},
+		{Name: "m4", Title: "M4", Online: true, MaxSlots: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		busy := mustEnqueue(t, a.queue, EnqueueInput{Title: fmt.Sprintf("busy-%d", i), Repo: "/srv/code/app", Machine: "m1", Now: testStart})
+		if _, _, err := a.queue.LeaseTask(busy.ID, "worker-1", "m1", testStart); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	unknown := call(t, a, "POST", "/tasks", strings.TrimSuffix(validTask, "}")+`,"machine":"nonexistent"}`)
+	if unknown.Status != http.StatusBadRequest || unknown.Code != "unknown_machine" {
+		t.Fatalf("unknown machine: %d %v", unknown.Status, unknown.Body)
+	}
+
+	agyAns := call(t, a, "POST", "/tasks", strings.TrimSuffix(validTask, "}")+`,"agent_type":"agy","launcher":"AGY"}`)
+	if agyAns.Status != http.StatusCreated {
+		t.Fatalf("agy normalize: %d %v", agyAns.Status, agyAns.Body)
+	}
+	if _, hasLauncher := taskOf(t, agyAns)["launcher"]; hasLauncher {
+		t.Fatalf("expected launcher=AGY with agent_type=agy to normalize away, got %v", taskOf(t, agyAns))
+	}
+
+	pinnedFull := call(t, a, "POST", "/tasks", strings.TrimSuffix(validTask, "}")+`,"machine":"m1"}`)
+	if pinnedFull.Status != http.StatusCreated {
+		t.Fatalf("pinned full create: %d %v", pinnedFull.Status, pinnedFull.Body)
+	}
+	warn, _ := pinnedFull.Body["warning"].(string)
+	if !strings.Contains(warn, "machine_full_others_free") || !strings.Contains(warn, "m4(2)") {
+		t.Fatalf("expected pinned full warning naming m4(2), got %v", pinnedFull.Body)
+	}
+}
+
+func TestListTasksExposesMachinesAndHoldReason(t *testing.T) {
+	a := newTestApp(t)
+	if err := a.queue.SetMachines([]MachineSlot{
+		{Name: "m1", Title: "M1", Online: true, MaxSlots: 1},
+		{Name: "m4", Title: "M4", Online: true, Degraded: true, MaxSlots: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	busy := mustEnqueue(t, a.queue, EnqueueInput{Title: "Occupier", Repo: "/srv/code/app", Machine: "m1", Now: testStart})
+	if _, _, err := a.queue.LeaseTask(busy.ID, "worker-1", "m1", testStart); err != nil {
+		t.Fatal(err)
+	}
+	blocked := mustEnqueue(t, a.queue, EnqueueInput{Title: "Blocked default claude", Repo: "/srv/code/app", Now: testStart})
+
+	ans := call(t, a, "GET", "/tasks", "")
+	if ans.Status != http.StatusOK {
+		t.Fatalf("GET /tasks: %d %v", ans.Status, ans.Body)
+	}
+	sched := ans.Body["scheduler"].(map[string]any)
+	machines := sched["machines"].([]any)
+	if len(machines) != 2 {
+		t.Fatalf("expected 2 scheduler.machines, got %v", machines)
+	}
+	if m4 := machines[1].(map[string]any); m4["name"] != "m4" || m4["degraded"] != true || m4["max"] != float64(2) {
+		t.Fatalf("unexpected m4 scheduler entry: %v", m4)
+	}
+	var gotHold any
+	for _, raw := range ans.Body["tasks"].([]any) {
+		m := raw.(map[string]any)
+		if m["id"] == blocked.ID {
+			gotHold = m["hold_reason"]
+		}
+	}
+	if gotHold != "no_free_machine_slots" {
+		t.Fatalf("expected hold_reason=no_free_machine_slots on %s, got %v", blocked.ID, gotHold)
+	}
+}
