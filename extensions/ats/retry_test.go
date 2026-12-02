@@ -54,6 +54,8 @@ func TestTurnErrorClass(t *testing.T) {
 		{"", "connect ETIMEDOUT", "gateway_error"},
 		{"", "Request Timed Out", "gateway_error"},
 		{"", "context deadline exceeded", "gateway_error"},
+		{"", "FAILED_PRECONDITION (code 400): User location is not supported for the API use.", "gateway_error"},
+		{"", "region is not supported", "gateway_error"},
 		// Words that only look like the above.
 		{"", "the limited edition build failed to generate", "task_failed"},
 		{"", "could not read the author field of the commit", "task_failed"},

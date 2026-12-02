@@ -548,6 +548,8 @@ func errorClassInWords(class string) string {
 		return "the work did not pass (the acceptance command failed, or the agent's turn ended in an error)"
 	case "incomplete":
 		return "the agent reported the work is not done"
+	case "empty_reply":
+		return "the agent ended its turn without any reply text"
 	case "timeout":
 		return "it ran out of time"
 	case "infra_error":
@@ -1142,6 +1144,15 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt, refreshSlo
 			})
 			return true
 		}
+		if strings.TrimSpace(reply) == "" && (t.PermissionProfile != PermissionDefault || t.Acceptance == nil || strings.TrimSpace(t.Acceptance.Command) == "") {
+			d.finish(ctx, t, att, outcome{
+				state:    StateFailed,
+				verdict:  VerdictFail,
+				errClass: "empty_reply",
+				message:  "Agent 结束本轮但未产出任何正文回复，拒绝进入验收",
+			})
+			return true
+		}
 		return d.startAcceptance(ctx, t, att, reply) || clearedOffline
 	}
 	return clearedOffline
@@ -1291,7 +1302,8 @@ func turnErrorClass(kind, text string) string {
 	case has("502", "503", "504", "bad gateway", "gateway timeout", "service unavailable", "inference gateway",
 		"connection refused", "connection reset", "no route to host", "dial tcp", "i/o timeout",
 		"no internet route", "ehostunreach", "enetunreach", "econnrefused", "etimedout",
-		"request timed out", "context deadline exceeded"):
+		"request timed out", "context deadline exceeded",
+		"user location is not supported", "location is not supported", "region is not supported"):
 		return "gateway_error"
 	case has("overloaded"):
 		return "rate_limited"
