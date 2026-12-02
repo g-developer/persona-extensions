@@ -177,6 +177,7 @@ func migrateV05Cmd(args []string) error {
 	if strings.TrimSpace(*dir) == "" {
 		return fmt.Errorf("-state is required")
 	}
+	installOpsTerms(*dir)
 	if *rollbackTS != "" {
 		if *dry || *apply {
 			return fmt.Errorf("-rollback cannot be combined with -dry or -apply")
@@ -584,7 +585,7 @@ func RunMigrateV05Phase1(st *store.State, today string, focusLimit int) MigrateV
 			if ev.Authority == "" {
 				switch cls {
 				case entry.SessionDirectHuman:
-					if !ev.Reported && (ev.Who == entry.WhoSelf || ev.Role == voice.RoleUser || ev.Role == "") && relay.Classify(ev.Quote) == relay.None {
+					if !ev.Reported && (ev.Who == entry.WhoSelf || ev.Role == voice.RoleUser || ev.Role == "") && relay.Classify(st.QuoteOf(*ev)) == relay.None {
 						if (e.Facet == entry.Interaction || e.Facet == entry.Tools) && strings.EqualFold(e.Type, "correction") {
 							ev.Authority = entry.AuthDirectSelfCorrection
 						} else {

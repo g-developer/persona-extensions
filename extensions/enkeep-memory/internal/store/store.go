@@ -343,7 +343,7 @@ type State struct {
 	SourceClean *SourceClean          `json:"source_clean,omitempty"`
 	Installed   string                `json:"installed"`
 	Done        map[string]*Done      `json:"done,omitempty"`
-	Items       map[string]*Item      `json:"items"`
+	Items       map[string]*Item      `json:"items,omitempty"`
 	Rejections  []Rejection           `json:"rejections"`
 	Digests     map[string]*Digest    `json:"digests"` // "<chat>@<day>", "<chat>@<day>#<part>" for a batch of it
 	Triage      map[string]*TriageTag `json:"triage"`
@@ -425,6 +425,25 @@ type State struct {
 	// ModelPause: the model could not be called for a day's pass; the day is kept to run again and passes wait
 	// until NextTry. Cleared by the next pass that reaches the model.
 	ModelPause *ModelPause `json:"model_pause,omitempty"`
+
+	// quotes resolves externalized entry.Evidence.QuoteRef on demand from quotes-v3.jsonl (never serialized).
+	quotes *QuoteSidecar
+}
+
+// QuoteOf transparently returns ev.Quote when inline, or loads it on demand from quotes-v3.jsonl via ev.QuoteRef.
+// Always returns "" when no quote exists or no sidecar is attached; safe for concurrent readers on published snapshots.
+func (s *State) QuoteOf(ev entry.Evidence) string {
+	if ev.Quote != "" {
+		return ev.Quote
+	}
+	if ev.QuoteRef == "" || s == nil || s.quotes == nil {
+		return ""
+	}
+	q, ok, err := s.quotes.Lookup(ev.QuoteRef)
+	if err != nil || !ok {
+		return ""
+	}
+	return q
 }
 
 // ModelPause is why and since when the passes wait for the model, and when they try again.
@@ -522,17 +541,26 @@ type Store struct {
 	// NoEvents: a dry run's copy of the store; AppendEvents writes nothing.
 	NoEvents bool
 
-	// Copy-on-Write snapshot generation: entries with gen <= publishedGen are immutable once published.
+	// Copy-on-Write snapshot generation: entries and shared read-only domains with gen <= publishedGen are immutable once published.
 	publishedGen uint64
+	graphGen     uint64
+	contactsGen  uint64
+	proposalsGen uint64
+	itemsGen     uint64
 
 	// Event batching and rotation state (managed in events.go).
-	evBatchDepth int
-	evBatch      []entry.Event
-	evRotateMax  int64
+	evBatchDepth   int
+	evBatchWritten int
+	evBatch        []entry.Event
+	evRotateMax    int64
 
-	// On-demand tiered Done index state (managed in tiering.go).
+	// On-demand tiered Done index, v3 Items sidecar, and Quotes sidecar state (managed in tiering.go & sidecar_index.go).
 	doneRefs     int
 	doneArchived map[string]bool
+	itemsRefs    int
+	itemsIdxMu   sync.RWMutex
+	itemsIdx     *fileOffsetIndex
+	quoteSidecar *QuoteSidecar
 }
 
 const stateStreamBufSize = 256 * 1024
@@ -589,6 +617,8 @@ func Open(dir string) (*Store, error) {
 	}
 	st.S.init(st.Now())
 	st.S.InternStrings()
+	st.quoteSidecar = NewQuoteSidecar(st.quotesSidecarPath())
+	st.S.quotes = st.quoteSidecar
 	_ = st.RecoverRotatingEvents()
 	return st, nil
 }
@@ -681,6 +711,7 @@ func (s *State) Clone(now time.Time) (*State, error) {
 		return nil, err
 	}
 	out.init(now)
+	out.quotes = s.quotes
 	return out, nil
 }
 
@@ -706,7 +737,7 @@ func (s *Store) LockWithin(d time.Duration) bool {
 	}
 }
 
-// Save writes the state atomically using streaming JSON encoding (avoiding whole-state json.Marshal buffers).
+// Save writes the state atomically using true field-by-field streaming JSON encoding (avoiding whole-state buffers).
 // Call it with the lock held.
 func (s *Store) Save() error {
 	if s.Dir == "" {
@@ -716,13 +747,32 @@ func (s *Store) Save() error {
 		return err
 	}
 	path := filepath.Join(s.Dir, "state.json")
-	if s.HasDoneIndex() {
+	hasDone := s.HasDoneIndex()
+	hasItems := s.HasItemsSidecar()
+	if hasDone {
 		if err := s.saveDoneIndexIfLoaded(); err != nil {
 			return err
 		}
-		// Never re-inline Done back into a tiered state.json; keep in-memory s.S.Done intact for active callers.
+	}
+	if hasItems {
+		if err := s.saveItemsSidecarIfLoaded(); err != nil {
+			return err
+		}
+	}
+	if s.HasQuoteSidecar() {
+		if err := s.externalizeInlineQuotesLocked(); err != nil {
+			return err
+		}
+	}
+	if hasDone || hasItems {
+		// Never re-inline tiered Done or v3 Items back into state.json; keep in-memory maps intact for active callers.
 		cp := *s.S
-		cp.Done = nil
+		if hasDone {
+			cp.Done = nil
+		}
+		if hasItems {
+			cp.Items = nil
+		}
 		return writeJSONAtomic(path, &cp)
 	}
 	return writeJSONAtomic(path, s.S)
@@ -942,6 +992,7 @@ func writeAtomic(path string, b []byte) error {
 }
 
 // writeJSONAtomic streams v as JSON into a temporary file, flushes, fsyncs, and atomically renames over path.
+// For *State values it uses true field-by-field streaming via encodeStateStreaming so no whole-state buffer is allocated.
 func writeJSONAtomic(path string, v any) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".state-tmp-*")
@@ -951,11 +1002,24 @@ func writeJSONAtomic(path string, v any) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	bw := bufio.NewWriterSize(tmp, stateStreamBufSize)
-	enc := json.NewEncoder(bw)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		tmp.Close()
-		return err
+	switch tv := v.(type) {
+	case *State:
+		if err := encodeStateStreaming(bw, tv); err != nil {
+			tmp.Close()
+			return err
+		}
+	case State:
+		if err := encodeStateStreaming(bw, &tv); err != nil {
+			tmp.Close()
+			return err
+		}
+	default:
+		enc := json.NewEncoder(bw)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(v); err != nil {
+			tmp.Close()
+			return err
+		}
 	}
 	if err := bw.Flush(); err != nil {
 		tmp.Close()
@@ -1038,8 +1102,16 @@ func (s *Store) Replace(ns *State) {
 	ns.init(s.Now())
 	if s.publishedGen > 0 {
 		s.publishedGen++
+		nextGen := s.publishedGen + 1
+		s.graphGen = nextGen
+		s.contactsGen = nextGen
+		s.proposalsGen = nextGen
+		s.itemsGen = nextGen
 	}
 	*s.S = *ns
+	if qs := s.ensureQuoteSidecar(); qs != nil {
+		s.S.quotes = qs
+	}
 }
 
 // RecallDays is how many days of enkeep_recall counts are kept.

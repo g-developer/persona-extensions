@@ -50,6 +50,11 @@ func (c *Curator) RunDaily(ctx context.Context, day string, dry bool) (*store.Ru
 		return nil, err
 	}
 	defer releaseDone()
+	releaseItems, err := c.St.AcquireItems()
+	if err != nil {
+		return nil, err
+	}
+	defer releaseItems()
 	c.St.BeginEventBatch()
 	defer func() { _ = c.St.EndEventBatch() }()
 	// Snapshot pre-run Updated timestamps only on historical reruns (day < latestActiveDay) so Consolidate
@@ -993,7 +998,8 @@ func (c *Curator) reject(done *store.Done, class, code, claim, day string) {
 func (c *Curator) keepItem(class string, it schema.Item, ev []store.Evidence, flags []string, day string) string {
 	id := "i-" + hash(class, norm.Q(it.About), norm.Q(it.Claim))[:12]
 	week := ISOWeek(day)
-	cur := c.St.S.Items[id]
+	items := c.St.MutateItems()
+	cur := items[id]
 	if cur == nil {
 		// Same quotes within 7 days as an existing item of the class: the same observation worded differently.
 		if dup := c.sameQuotes(class, ev, day); dup != nil {
@@ -1009,7 +1015,7 @@ func (c *Curator) keepItem(class string, it schema.Item, ev []store.Evidence, fl
 		default:
 			cur.Status = "candidate"
 		}
-		c.St.S.Items[id] = cur
+		items[id] = cur
 	} else if len(flags) == 0 && len(cur.Flags) > 0 {
 		cur.Flags = nil // clean evidence for the same claim outweighs a flagged one
 	}
@@ -1587,7 +1593,7 @@ func (c *Curator) recordLedgerObservations(u *Unit, obs []schema.Observation, hi
 		if e.Count > 1 && u != nil && u.Ref != "" && u.Day != "" {
 			sightingID = e.ID + "@" + u.Ref + "@" + u.Day
 		}
-		quote := latestEntryQuote(e, u.Ref, u.Day)
+		quote := latestEntryQuote(c.St.S, e, u.Ref, u.Day)
 		isViol := e.Facet == entry.Interaction &&
 			(strings.EqualFold(e.Type, "correction") || strings.TrimSpace(e.Rejected) != "")
 		origin := ledger.OriginExtracted
@@ -1668,15 +1674,17 @@ func (c *Curator) recordLedgerObservations(u *Unit, obs []schema.Observation, hi
 	}
 }
 
-func latestEntryQuote(e *entry.Entry, ref, day string) string {
+func latestEntryQuote(s *store.State, e *entry.Entry, ref, day string) string {
 	for i := len(e.Evidence) - 1; i >= 0; i-- {
 		ev := e.Evidence[i]
-		if ev.Ref == ref && (day == "" || ev.Day == day) && strings.TrimSpace(ev.Quote) != "" {
-			return ev.Quote
+		if ev.Ref == ref && (day == "" || ev.Day == day) {
+			if q := s.QuoteOf(ev); strings.TrimSpace(q) != "" {
+				return q
+			}
 		}
 	}
 	for i := len(e.Evidence) - 1; i >= 0; i-- {
-		if q := strings.TrimSpace(e.Evidence[i].Quote); q != "" {
+		if q := strings.TrimSpace(s.QuoteOf(e.Evidence[i])); q != "" {
 			return q
 		}
 	}

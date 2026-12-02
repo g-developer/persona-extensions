@@ -1,5 +1,43 @@
 # enkeep-memory changelog
 
+## 0.5.4
+
+- **Managed rulebook batch job queue and single-call bulk import tool (zero new hub permissions).**
+  - Added an extension-local managed rulebook batch job queue (`<dataDir>/rulebook-jobs/{pending,done,failed}`)
+    scanned on startup and every 5 seconds (ignoring hidden/`.tmp` files, rejecting symlinks and payloads over
+    2 MiB, and writing `0600` `<job-id>.result.json` reports atomically). Supports single-op and sequential
+    `ops[]` jobs (`import`, `upsert`, `retire`, `list`, `render`) through the full rulebook curation engine and
+    Hub `assistant.entries.write` / `withdraw` RPCs, resolving the main conversation via `assistant.conversations`
+    when `caller_session` is omitted for rulebooks authorizing role `"main"`.
+  - Added single-call batch write action `enkeep_rule_import` (up to 200 rules per call, deterministic Tier 1+2
+    by default, with pre-card credential validation and `dry_run` preview) to eliminate per-rule confirmation
+    fatigue during bulk rulebook imports.
+
+## 0.5.3
+
+- **Managed rulebook curation, Hub SDK alignment, and interactive App UI.**
+  - Synced `sdk/go/` from upstream `nwverse/persona@77592e9cd2` (managed rulebook RPC schemas
+    `assistant.rulebooks.list`, `assistant.entries.write`, `assistant.entries.withdraw`, narrow scope
+    `assistant.entries.write`, and `UIParams.owner_ui_token`) and declared `assistant.entries.write` in
+    `persona-extension.json`.
+  - Added stateless Hub-backed rulebook curation (`internal/rulebook`, `internal/hubapi/ledger_write.go`) with
+    pre-write credential interception, three-tier deduplication and conflict detection, hard line/byte budget
+    enforcement without silent truncation, deterministic Markdown rendering, `event.assistant.entries.changed`
+    cache invalidation, and `rulebook:*` exclusion during daily personal-memory extraction.
+  - Added write actions `enkeep_rule_upsert` and `enkeep_rule_retire` (forwarding `connector.actions.do`'s
+    hub-authenticated `conversation_id` as `caller_session`), read-only `agent_tools` `enkeep_rule_list` and
+    `enkeep_rulebook_render`, and generic batch import subcommand `enkeep-memory rulebook-import` (`-dry` / `-apply`).
+  - Added `persona-view` rulebook management pages (overview, multi-rulebook switcher, grouped active list with
+    line/byte budget bars, create/edit/retire/restore actions forwarding `UIParams.owner_ui_token`, Markdown
+    preview, and archived supersede history chains) while keeping the 5-tab bar invariant and graceful degradation
+    on hubs without the new RPCs or grant.
+- **Resilient weekly `ledger.Map` batching and truncation recovery.**
+  - Tuned `ledger.Map` defaults (`defaultMapBatchSize=15`, `defaultMapMaxTokens=12000`) and added adaptive binary
+    batch splitting with deterministic single-entry (`AccountFromEntryWith`) and compact-only fallbacks on
+    unreadable/truncated JSON replies—preventing infinite `S12b_ledger_map` retry loops while preserving T0
+    `UserEdited` locks, idempotency, refusal handling, and strict propagation of context cancellation and transport
+    errors.
+
 ## 0.5.2
 
 - **O(1)-RAM storage, event-log rotation, and hot/cold state tiering.**

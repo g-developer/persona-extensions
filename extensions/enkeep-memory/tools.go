@@ -103,6 +103,12 @@ var readTools = []tool{
 			"to":    map[string]any{"type": "string", "pattern": `^\d{4}-\d{2}-\d{2}$`, "description": "optional window end YYYY-MM-DD for per-contract violation readings"},
 			"query": map[string]any{"type": "string", "description": "optional substring or contract ID filter for violation readings"},
 		}}},
+	{Name: "enkeep_rule_list", Description: "List managed rulebooks configured on the hub, or list active/archived/review-due " +
+		"rules and budget status for one rulebook directly from the hub assistant_entries ledger. Read-only.",
+		InputSchema: ruleListSchema()},
+	{Name: "enkeep_rulebook_render", Description: "Deterministically group, sort, and render a managed rulebook's active " +
+		"rules (and optional archived history) into Markdown along with exact line/byte budget counts and SHA-256 digest. Read-only.",
+		InputSchema: rulebookRenderSchema()},
 }
 
 var writeTools = []tool{
@@ -159,6 +165,20 @@ var writeTools = []tool{
 		"write/propose Focus person_card profiles to KB person pages with WAL/readback), or undo (undo a person_card " +
 		"writeback). A write: the hub confirms it on the user's phone unless its rules allow it.",
 		InputSchema: peopleManageSchema()},
+	{Name: "enkeep_rule_upsert", Description: "Add, update, or consolidate a rule inside a hub-managed rulebook with " +
+		"credential interception, three-tier deduplication and conflict detection, automatic supersede chaining, hard " +
+		"section/global line and byte budget validation, and optimistic-lock hub writes. A write: the hub confirms it " +
+		"through its connector gate unless allowed for the caller.",
+		InputSchema: ruleUpsertSchema()},
+	{Name: "enkeep_rule_retire", Description: "Retire (status=superseded) or withdraw (status=wrong) one or more active " +
+		"rules inside a hub-managed rulebook, moving them out of the active view into archived history without deleting " +
+		"ledger records. A write: the hub confirms it through its connector gate unless allowed for the caller.",
+		InputSchema: ruleRetireSchema()},
+	{Name: "enkeep_rule_import", Description: "Batch-import up to 200 rules idempotently into a hub-managed rulebook in " +
+		"one call, running credential interception, three-tier deduplication, hard section/global line and byte budget " +
+		"validation, and optimistic-lock hub writes (unchanged rules skip as noop). A write: the hub confirms it once " +
+		"through its connector gate unless allowed for the caller.",
+		InputSchema: ruleImportSchema()},
 }
 
 // overviewArgs checks enkeep_overview_run's arguments: the pass's kind and its period.
@@ -258,10 +278,12 @@ func listed(list []tool, name string) bool {
 
 func (a *app) connector(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	var in struct {
-		Contribution string          `json:"contribution"`
-		Name         string          `json:"name"`
-		Args         json.RawMessage `json:"args"`
-		RequestID    string          `json:"request_id"`
+		Contribution   string          `json:"contribution"`
+		Name           string          `json:"name"`
+		Args           json.RawMessage `json:"args"`
+		RequestID      string          `json:"request_id"`
+		ConversationID string          `json:"conversation_id"`
+		CallerSession  string          `json:"caller_session"`
 	}
 	if len(raw) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -304,7 +326,13 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		if !listed(writeTools, in.Name) {
 			return nil, &ext.Error{Code: "invalid", Message: "unknown action " + in.Name}
 		}
-		text, err := a.doOnce(in.RequestID, func() (string, error) { return a.callTool(ctx, in.Name, in.Args) })
+		callerSession := strings.TrimSpace(in.ConversationID)
+		if callerSession == "" {
+			callerSession = strings.TrimSpace(in.CallerSession)
+		}
+		text, err := a.doOnce(in.RequestID, func() (string, error) {
+			return a.callToolWithMeta(ctx, in.Name, in.Args, in.RequestID, callerSession)
+		})
 		if err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: err.Error()}
 		}
@@ -480,6 +508,12 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 			fmt.Fprintf(&b, "\n- %s", id)
 		}
 		return b.String(), nil
+	case "enkeep_rule_upsert":
+		return describeRuleUpsert(raw)
+	case "enkeep_rule_retire":
+		return describeRuleRetire(raw)
+	case "enkeep_rule_import":
+		return describeRuleImport(raw)
 	}
 	return "", errors.New("unknown action " + name)
 }
@@ -540,7 +574,21 @@ func strictDecode(raw json.RawMessage, out any) error {
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	return a.callToolWithMeta(ctx, name, raw, "", "")
+}
+
+func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession string) (string, error) {
 	switch name {
+	case "enkeep_rule_list":
+		return a.ruleListTool(ctx, raw)
+	case "enkeep_rulebook_render":
+		return a.rulebookRenderTool(ctx, raw)
+	case "enkeep_rule_upsert":
+		return a.ruleUpsertTool(ctx, raw, requestID, callerSession)
+	case "enkeep_rule_retire":
+		return a.ruleRetireTool(ctx, raw, requestID, callerSession)
+	case "enkeep_rule_import":
+		return a.ruleImportTool(ctx, raw, requestID, callerSession)
 	case "enkeep_mark_wrong":
 		return a.markWrongTool(ctx, raw)
 	case "enkeep_people_manage":
@@ -1081,7 +1129,7 @@ func (a *app) peopleManageTool(ctx context.Context, raw json.RawMessage) (string
 		if err := a.c.SetPersonFocus(target, name, wantFocus); err != nil {
 			return "", err
 		}
-		people.RefreshFocusTiers(a.c.St.S.Contacts, a.c.Cfg.FocusLimit(), today)
+		people.RefreshFocusTiers(a.c.St.MutateContacts(), a.c.Cfg.FocusLimit(), today)
 		if err := a.c.St.Save(); err != nil {
 			return "", err
 		}

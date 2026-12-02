@@ -30,6 +30,8 @@
 //	enkeep-memory compact-state -state DIR [-dry]
 //	                                       apply hot/cold tiering to state.json (done-index.jsonl + archive/*) with
 //	                                       pre-compaction backup and Live Entries SHA-256 verification
+//	enkeep-memory rulebook-import -rulebook SLUG -input FILE [-dry | -apply] [-render-out PATH]
+//	                                       idempotently validate, preview, or import rules into a hub-managed rulebook
 package main
 
 import (
@@ -68,6 +70,9 @@ func main() {
 	memguard.Apply(memguard.Config{
 		Logf: func(f string, args ...any) { log.Printf("enkeep-memory: "+f, args...) },
 	})
+	if len(os.Args) > 1 { // an offline command: the environment's ops terms (migrate-v04/v05 add the state's own file)
+		installOpsTerms("")
+	}
 	if len(os.Args) > 1 && os.Args[1] == "compact-events" {
 		if err := compactEventsCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory compact-events:", err)
@@ -78,6 +83,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "compact-state" {
 		if err := compactStateCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory compact-state:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "rulebook-import" {
+		if err := rulebookImportCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory rulebook-import:", err)
 			os.Exit(1)
 		}
 		return

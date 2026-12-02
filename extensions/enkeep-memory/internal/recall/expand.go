@@ -156,8 +156,14 @@ func buildSkeletonIdx(g *store.Graph, nNodes, nAsserts, nMerges, nUndone, nArch 
 	for _, ids := range idx.byNorm {
 		sort.Strings(ids)
 	}
+	assertionIDs := make([]string, 0, len(g.Assertions))
+	for aid := range g.Assertions {
+		assertionIDs = append(assertionIDs, aid)
+	}
+	sort.Strings(assertionIDs)
 	seenUndirected := map[string]bool{}
-	for _, a := range g.Assertions {
+	for _, aid := range assertionIDs {
+		a := g.Assertions[aid]
 		if a == nil || (a.Status != "active" && a.Status != "candidate") {
 			continue
 		}
@@ -214,7 +220,10 @@ func buildSkeletonIdx(g *store.Graph, nNodes, nAsserts, nMerges, nUndone, nArch 
 			if ai.edge.Predicate != aj.edge.Predicate {
 				return ai.edge.Predicate < aj.edge.Predicate
 			}
-			return ai.otherName < aj.otherName
+			if ai.otherName != aj.otherName {
+				return ai.otherName < aj.otherName
+			}
+			return ai.otherID < aj.otherID
 		})
 	}
 	return idx
@@ -233,7 +242,8 @@ func graphNodeName(g *store.Graph, id string) string {
 }
 
 // SkeletonNeighbors returns up to limit distinct 1-hop structural skeleton neighbor display names
-// for the given entity names using st.Graph. Used by memsrc.Subjects to index entity-anchored rules.
+// for the given entity names using st.Graph, sorted lexicographically before truncation for full determinism.
+// Used by memsrc.Subjects to index entity-anchored rules.
 func SkeletonNeighbors(st *store.State, entityNames []string, limit int) []string {
 	if limit <= 0 || len(entityNames) == 0 {
 		return nil
@@ -248,8 +258,7 @@ func SkeletonNeighbors(st *store.State, entityNames []string, limit int) []strin
 			selfNorm[q] = true
 		}
 	}
-	var out []string
-	seen := map[string]bool{}
+	seen := map[string]string{}
 	for _, name := range entityNames {
 		q := graph.NormKey(name, "")
 		if q == "" || isGenericOrHexEntity(q) {
@@ -261,16 +270,25 @@ func SkeletonNeighbors(st *store.State, entityNames []string, limit int) []strin
 					continue
 				}
 				oq := graph.NormKey(ae.otherName, "")
-				if oq == "" || isGenericOrHexEntity(oq) || selfNorm[oq] || seen[oq] {
+				if oq == "" || isGenericOrHexEntity(oq) || selfNorm[oq] {
 					continue
 				}
-				seen[oq] = true
-				out = append(out, ae.otherName)
-				if len(out) >= limit {
-					return out
+				if prev, ok := seen[oq]; !ok || ae.otherName < prev {
+					seen[oq] = ae.otherName
 				}
 			}
 		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out
 }
@@ -403,7 +421,7 @@ func matchEntities(st *store.State, qq string, words []string) []matchedEntity {
 			if len(nq) < 3 {
 				return false, false
 			}
-			// Pure ASCII entity names require exact or whole-token match so "st" never matches "astergate"
+			// Pure ASCII entity names require exact or whole-token match so "st" never matches "datastore"
 			// and "launch" never matches "launcher".
 			if nq == qq || slices.Contains(words, nq) {
 				return true, true
@@ -588,7 +606,7 @@ func expandEntities(st *store.State, q Query, qq string, words []string, today s
 		}
 
 		// 1. Structural skeleton edges from st.Graph.
-		// Prune incoming depends_on fan-in edges when a shared hub (e.g. astergate) has >2 dependents so
+		// Prune incoming depends_on fan-in edges when a shared hub (e.g. a gateway service) has >2 dependents so
 		// unrelated upstream projects do not flood the entity context.
 		if idx != nil && ent.nodeID != "" {
 			inDeps := 0
@@ -654,7 +672,7 @@ func expandEntities(st *store.State, q Query, qq string, words []string, today s
 
 		quoteSeen := map[string]bool{}
 		for _, e := range ruleEntries {
-			qs := UserQuotes(e, quotesPerEntity)
+			qs := UserQuotesWith(st, e, quotesPerEntity)
 			for _, qsItem := range qs {
 				if len(ec.Quotes) >= quotesPerEntity {
 					break
@@ -825,6 +843,11 @@ func firstNonEmptyStr(xs ...string) string {
 
 // UserQuotes extracts up to limit deduplicated L0 user-authored original quote slices (<=80 runes, with date).
 func UserQuotes(e *entry.Entry, limit int) []string {
+	return UserQuotesWith(nil, e, limit)
+}
+
+// UserQuotesWith is like UserQuotes, resolving externalized Evidence quotes via st when provided.
+func UserQuotesWith(st *store.State, e *entry.Entry, limit int) []string {
 	if e == nil || limit <= 0 {
 		return nil
 	}
@@ -835,7 +858,7 @@ func UserQuotes(e *entry.Entry, limit int) []string {
 		if ev.Who != entry.WhoSelf || ev.Reported {
 			continue
 		}
-		q := strings.Join(strings.Fields(ev.Quote), " ")
+		q := strings.Join(strings.Fields(st.QuoteOf(ev)), " ")
 		if q == "" {
 			continue
 		}

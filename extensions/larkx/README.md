@@ -17,6 +17,10 @@ Read this before installing:
 
 `larkx_send` accepts `mentions: [{id, name}]` using the exact person or bot and numeric id returned by `larkx_members` or `larkx_search`; write `@name` literally in `text` for each target. It builds a rich-text AT element and the notification user-id list, so the target gets a real mention rather than plain text. Without `mentions`, an @name stays ordinary text and the original send path is unchanged. Assistant replies resolve exact names from the chat's member/bot roster (via `PullChatChattersRequest`) as well as recent senders and historical mentions; unknown or ambiguous names are never guessed.
 
+## Send Markdown rich text
+
+`larkx_send`, `larkx_send_dm`, `inbox.reply`, `/agent` replies, and pushes support Markdown formatting (`capabilities.format: "markdown"`). When `text` uses headings, bold/italic/bold-italic, strikethrough, inline code, fenced code blocks, blockquotes, lists, horizontal rules, tables, or `[label](https://...)` links, it is sent as a Feishu `POST` (`type=2`) message with native `MARKDOWN` (`tag=49`, `MarkdownProperty`) elements; plain messages, `snake_case` identifiers, and bare URLs keep the original single-`TEXT` path. When combined with `mentions`, `@name` lines emit `P`/`AT` rich-text elements alongside native `MARKDOWN` blocks. Explicit `4xx`/negative-id gateway rejections fall back to inline `TEXT` and then plain `TEXT` without retrying on HTTP `5xx`, and incoming `tag=49` messages decode cleanly on read-back. Details are in the [extension guide](../../docs/extensions/larkx.md#markdown-rich-text-sending).
+
 ## Send pictures and files
 
 `larkx_send` and `larkx_send_dm` also take `image` and `file`: the absolute path of a local picture (PNG, JPEG, GIF, WebP or BMP, up to 10 MB) or file (up to 30 MB) on the hub's machine. `text` is then optional; the text, the picture and the file each go as a message of their own, in that order, and `reply_to` puts all of them in the topic. The phone confirmation lists each file's name, type, size, path and SHA-256 prefix before the text. Nothing is uploaded until the user approves, and a file that changed after the card is not sent. Symbolic links, directories, devices, empty or oversized files, credential locations (`.ssh`, `.env`, private keys, the hub's `.persona` directory, this extension's data and the like) are refused. Details are in the [extension guide](../../docs/extensions/larkx.md#pictures-and-files).
@@ -30,6 +34,8 @@ Only your own fresh live messages qualify: another person mentioning you does no
 ## Topics in groups
 
 In a group, a request outside a topic starts a new assistant conversation, and its answer opens a topic under it. A later request in that topic continues the same conversation; sending `/new` with the configured trigger prefix (for example `/agent /new`) there starts the topic over. A topic group works the same way, one conversation per topic. Requests in direct chats go to the channel's target, the main chat by default. Set **群话题各开对话** (`agent_group_topics`, enabled by default) to `false` to send group requests there too. This needs a hub with per-thread conversations for extension channels; an older hub sends every request to the target.
+
+Set **/agent 话题回复** (`agent_reply_in_thread`, enabled by default) to `false` to post answers to non-topic requests as quoted replies in the main chat stream (without opening a new thread), instead of starting a thread under the request. Requests already inside an existing topic still answer in that topic, and topic groups keep their native topic replies. This setting controls only where replies appear in Feishu and does not change the assistant conversation routing controlled by `agent_group_topics` or channel `thread_mode`.
 
 ## Command hooks
 

@@ -317,7 +317,7 @@ func (c *Curator) buildCardRequestLocked(key string, persons []string, items []*
 			part = entry.PartFact
 		}
 		in.Items = append(in.Items, cardItem{ID: id, Part: part, Dim: a.Type, Text: a.Text, Day: a.First, By: by,
-			Reported: reported, ReportedBy: strings.Join(reporters, "、"), Quotes: quotesOf(a, 2)})
+			Reported: reported, ReportedBy: strings.Join(reporters, "、"), Quotes: quotesOf(s, a, 2)})
 	}
 	raw, _ := json.Marshal(in)
 	return string(raw), lineIDs, itemIDs
@@ -496,6 +496,7 @@ func (c *Curator) runCardsUnlocked(ctx context.Context, m model.Model, today str
 		}
 		var commitErr error
 		if w != nil && sinceCommit >= cardCommitEvery {
+			w.cp.Stage = StageS10WeeklyPeople
 			commitErr = w.commitLocked(false)
 			sinceCommit = 0
 		}
@@ -755,7 +756,9 @@ func neverForCard(s *store.State, persons []string) []string {
 		if e.Part == entry.PartUserEval {
 			for _, ev := range e.Evidence {
 				if ev.Who == entry.WhoSelf {
-					out = append(out, ev.Quote)
+					if q := s.QuoteOf(ev); q != "" {
+						out = append(out, q)
+					}
 				}
 			}
 		}
@@ -763,7 +766,9 @@ func neverForCard(s *store.State, persons []string) []string {
 			if m := s.Entries[id]; m != nil && e.Part == entry.PartUserEval {
 				for _, ev := range m.Evidence {
 					if ev.Who == entry.WhoSelf {
-						out = append(out, ev.Quote)
+						if q := s.QuoteOf(ev); q != "" {
+							out = append(out, q)
+						}
 					}
 				}
 			}
@@ -958,6 +963,7 @@ func (c *Curator) cardInput(today string) people.Input {
 	due, overdue := CommitmentsDue(s, today)
 	in := people.Input{Entries: s.Entries, Contacts: s.Contacts, Merges: s.PersonMerges, Switches: s.Switches, Rhythm: s.Rhythm,
 		Today: today, Names: func(p string) string { return c.personName(speaker.PersonID(p)) },
+		QuoteOf: s.QuoteOf,
 		Due: map[string]bool{}, Overdue: map[string]bool{}}
 	for _, e := range due {
 		in.Due[e.ID] = true
@@ -980,10 +986,11 @@ func (c *Curator) SetPersonFocus(person, name string, focus bool) error {
 	if speaker.PersonID(person) == "" {
 		return fmt.Errorf("not a person: %s", person)
 	}
+	contacts := c.St.MutateContacts()
 	if focus {
-		people.SetFocus(c.St.S.Contacts, person, name, c.today())
+		people.SetFocus(contacts, person, name, c.today())
 	} else {
-		people.ExcludeFocus(c.St.S.Contacts, person, name, c.today())
+		people.ExcludeFocus(contacts, person, name, c.today())
 	}
 	tier := entry.PortraitTierExcluded
 	if focus {
@@ -1003,7 +1010,8 @@ func (c *Curator) BindPersonAlias(person, alias string) error {
 	if c.St.S.Contacts[person] == nil {
 		return fmt.Errorf("unknown contact: %s", person)
 	}
-	if !people.AddAlias(c.St.S.Contacts, person, alias) {
+	contacts := c.St.MutateContacts()
+	if !people.AddAlias(contacts, person, alias) {
 		return nil
 	}
 	data, _ := json.Marshal(map[string]string{"person": person, "alias": people.CanonicalName(alias)})
@@ -1019,7 +1027,8 @@ func (c *Curator) RemovePersonAlias(person, alias string) error {
 	if c.St.S.Contacts[person] == nil {
 		return fmt.Errorf("unknown contact: %s", person)
 	}
-	if !people.RemoveAlias(c.St.S.Contacts, person, alias) {
+	contacts := c.St.MutateContacts()
+	if !people.RemoveAlias(contacts, person, alias) {
 		return nil
 	}
 	data, _ := json.Marshal(map[string]string{"person": person, "alias": people.CanonicalName(alias)})
@@ -1042,7 +1051,7 @@ func (c *Curator) SyncPeopleProfiles(ctx context.Context, today, runID string) (
 	if strings.TrimSpace(runID) == "" {
 		runID = fmt.Sprintf("people-sync-%s-%d", today, c.now().Unix())
 	}
-	people.RefreshFocusTiers(c.St.S.Contacts, c.Cfg.FocusLimit(), today)
+	people.RefreshFocusTiers(c.St.MutateContacts(), c.Cfg.FocusLimit(), today)
 	run := &store.Run{ID: runID, Kind: "people_sync", Period: today, Started: c.stamp(), Counts: map[string]int{}}
 	c.proposePeople(ctx, today, run)
 	proposed = run.Counts["proposal_person_card"]
@@ -1055,7 +1064,7 @@ func (c *Curator) SyncPeopleProfiles(ctx context.Context, today, runID string) (
 // CreateLocalPerson creates a plugin-local Focus contact (LocalOnly=true) for someone not yet in the KB.
 // Call it with the store's lock held.
 func (c *Curator) CreateLocalPerson(name string, aliases []string) (string, error) {
-	ct := people.CreateLocalContact(c.St.S.Contacts, "", name, aliases, c.today())
+	ct := people.CreateLocalContact(c.St.MutateContacts(), "", name, aliases, c.today())
 	if ct == nil {
 		return "", errors.New("person name is required")
 	}
@@ -1093,7 +1102,7 @@ func (c *Curator) SetContact(person, name, choice string) error {
 	if choice != people.Added && choice != people.Removed && choice != "" {
 		return fmt.Errorf("unknown choice %q", choice)
 	}
-	people.Set(c.St.S.Contacts, person, name, choice, c.today())
+	people.Set(c.St.MutateContacts(), person, name, choice, c.today())
 	data, _ := json.Marshal(map[string]string{"person": person, "choice": choice})
 	c.event(entry.Event{V: entry.EventVersionV2, At: c.stamp(), Kind: entry.EvUser, Entry: person, Detail: "contact", Patch: json.RawMessage(data)})
 	return nil
@@ -1397,8 +1406,8 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 			pr := c.propose("person_card", "人物画像写进人物页", detail, target, ch, ids, nil, needs)
 			if pr.Created == c.today() {
 				run.Counts["proposal_person_card"]++
-				for _, old := range s.Proposals {
-					if old != pr && old.Kind == "person_card" && old.Target == target && (old.Status == "pending" || old.Status == "blocked" || old.Status == "later") {
+				for _, old := range c.St.MutateProposals() {
+					if old.ID != pr.ID && old.Kind == "person_card" && old.Target == target && (old.Status == "pending" || old.Status == "blocked" || old.Status == "later") {
 						old.Status, old.Decided = "expired", c.today() // a newer card replaces it
 					}
 				}
@@ -1584,7 +1593,7 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 			if views >= 3 {
 				break
 			}
-			q := strings.TrimSpace(ev.Quote)
+			q := strings.TrimSpace(s.QuoteOf(ev))
 			if !userSaid(ev) || q == "" || seen[norm.Q(q)] {
 				continue
 			}

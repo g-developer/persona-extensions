@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from . import outbound
 from .hooks import delivery_id
-from .real import UploadError, mention_parts
+from .real import UploadError, parse_markdown_rich_text
 from .wire import RpcError
 
 ID = "larkx"
@@ -80,7 +80,7 @@ SEND_SCHEMA = {
     "type": "object",
     "properties": {
         "chat": {"type": "string", "description": "The chat's id, from larkx_chats or an inbox item."},
-        "text": {"type": "string", "description": "The message, plain text. Write @name exactly as in mentions. May be left out when image or file is given."},
+        "text": {"type": "string", "description": "The message, plain text or Markdown. Write @name exactly as in mentions. May be left out when image or file is given."},
         "mentions": {"type": "array", "maxItems": 100, "description": "People or bots to really @; a plain @name without an entry here is ordinary text.",
                      "items": {"type": "object", "additionalProperties": False, "required": ["id", "name"],
                                "properties": {"id": {"type": "string", "description": "The person or bot numeric id from larkx_members or larkx_search."},
@@ -95,7 +95,7 @@ SEND_DM_SCHEMA = {
     "type": "object",
     "properties": {
         "user": {"type": "string", "description": "The person's id, from larkx_search."},
-        "text": {"type": "string", "description": "The message, plain text. May be left out when image or file is given."},
+        "text": {"type": "string", "description": "The message, plain text or Markdown. May be left out when image or file is given."},
         "image": {"type": "string", "description": "Absolute path of a local picture on the hub's machine (PNG, JPEG, GIF, WebP or BMP, at most 10 MB), sent as its own Feishu image message after the text."},
         "file": {"type": "string", "description": "Absolute path of a local file on the hub's machine (at most 30 MB), sent as its own Feishu file message after the text and the picture."},
     },
@@ -131,7 +131,7 @@ def _mentions(args, text):
     if not args.get("mentions"):
         return []
     try:
-        mention_parts(text, args.get("mentions") or [])
+        parse_markdown_rich_text(text, args.get("mentions") or [])
     except ValueError as e:
         raise RpcError(str(e), "invalid_params") from e
     return args.get("mentions") or []
@@ -169,6 +169,10 @@ class Connector:
         # A group request carries its topic as the channel message's thread: the hub keeps one conversation per topic
         # (setting agent_group_topics).
         self.topics = True
+        # A non-topic /agent reply opens a thread under the request by default (setting agent_reply_in_thread). When
+        # False, replies to non-topic requests stay in the main chat stream as quoted replies, while requests already
+        # inside a topic still reply in that topic.
+        self.reply_in_thread = True
         # Requests whose "on it" reaction was already swapped for "done" (several answers may go under one).
         self._reacted_done = set()
         # The user's own /commands that go to their own address instead of the assistant (hooks.Hooks), or None.
@@ -585,8 +589,16 @@ class Connector:
         if not signed_in or request is None or request["sender"] != me or self._agent_request(request, me) is None:
             # Only an answer to one of the user's own /agent goes out: nothing in a chat they did not ask in.
             raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
-        out = self._channel_out("channel:" + ref, request["chat"], text, request.get("root") or request["id"],
-                                lambda: self._context_mentions(request, text))
+        existing_root = (request.get("root") or "").strip()
+        if existing_root == "0":
+            existing_root = ""
+        in_topic = bool(request.get("in_topic"))
+        reply_in_thread = in_topic or self.reply_in_thread
+        target_root = (existing_root or request["id"]) if reply_in_thread else request["id"]
+        out = self._channel_out(
+            "channel:" + ref, request["chat"], text, target_root,
+            lambda: self._context_mentions(request, text), reply_in_thread=reply_in_thread,
+        )
         self._react_done(request["id"])
         return out
 
@@ -612,7 +624,7 @@ class Connector:
         self._react(msg_id, REACT_ON_IT, remove=True)
         self._react(msg_id, REACT_DONE)
 
-    def _channel_out(self, key, chat, text, root, mentions=None):
+    def _channel_out(self, key, chat, text, root, mentions=None, reply_in_thread=True):
         """Sends one channel message once, keyed on its ref: again, it answers what the first send ended with."""
         claimed, result = self.store.claim_send(key)
         if not claimed:
@@ -620,8 +632,13 @@ class Connector:
                 return {"message_id": result}
             raise RpcError(_UNKNOWN_SEND)
         try:
-            msg_id = self.backend.send(chat, text, root, mentions=mentions() if mentions else [])
-        except Exception:
+            resolved_mentions = mentions() if mentions else []
+            if reply_in_thread:
+                msg_id = self.backend.send(chat, text, root, mentions=resolved_mentions)
+            else:
+                msg_id = self.backend.send(chat, text, root, mentions=resolved_mentions, reply_in_thread=False)
+        except Exception as e:
+            self._log("channel send failed: %s" % type(e).__name__)
             msg_id = None
         if not msg_id:
             raise RpcError(_UNKNOWN_SEND)
@@ -723,7 +740,7 @@ class Connector:
         if not targets:
             return []
         try:
-            mention_parts(text, targets)
+            parse_markdown_rich_text(text, targets)
         except ValueError:
             return []
         return targets
@@ -983,7 +1000,8 @@ class Connector:
         if text:
             try:
                 msg_id = self.backend.send(chat, text, root, mentions=mentions)
-            except Exception:
+            except Exception as e:
+                self._log("send failed: %s" % type(e).__name__)
                 msg_id = None
             if not msg_id:
                 # Left without a result on purpose: this key is never tried again.
@@ -1092,9 +1110,16 @@ class Connector:
 
     def inbox_reply(self, p):
         thread, text = _required(p, "thread"), _required(p, "text")
-        key = p.get("client_id") or hashlib.sha256(("%s|%s|%s" % (thread, p.get("last"), text)).encode()).hexdigest()
+        mentions = _mentions(p, text)
+        if p.get("client_id"):
+            key = p["client_id"]
+        elif mentions:
+            encoded = json.dumps(mentions, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            key = hashlib.sha256(("%s|%s|%s|%s" % (thread, p.get("last"), text, encoded)).encode()).hexdigest()
+        else:
+            key = hashlib.sha256(("%s|%s|%s" % (thread, p.get("last"), text)).encode()).hexdigest()
         chat, _, root = thread.partition(":")
-        self._send_once("reply:" + key, chat, text, root or None)
+        self._send_once("reply:" + key, chat, text, root or None, mentions)
         return {}
 
     # threads

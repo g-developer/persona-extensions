@@ -14,7 +14,131 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 UPSTREAM = os.environ.get("LARKX_UPSTREAM", "")
 DEPS = os.environ.get("LARKX_DEPS", "")
 
-from larkx_persona.real import RealBackend, mute_state
+from larkx_persona.real import RealBackend, mute_state, parse_markdown_rich_text
+
+
+class OutboundMarkdownTest(unittest.TestCase):
+    def test_plain_text_without_mentions_stays_non_rich(self):
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text("@Example hi\n普通换行 2 * 3 * 4")
+        self.assertFalse(has_rich)
+        self.assertFalse(has_md)
+        self.assertEqual(inner, "@Example hi\n普通换行 2 * 3 * 4")
+        self.assertEqual([b[0] for b in blocks], ["line", "line"])
+
+    def test_inline_markdown_and_mentions_parse_together(self):
+        text = "@Alice **Root cause**: call `fetch_report` and check [docs](https://example.com/doc) *italic* `not @Alice`"
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text(text, mentions=[{"id": "7001", "name": "Alice"}])
+        self.assertTrue(has_rich)
+        self.assertTrue(has_md)
+        self.assertEqual(blocks[0][0], "line")
+        nodes = blocks[0][1]
+        self.assertEqual(nodes[0], ("at", {"id": "7001", "name": "Alice"}))
+        self.assertIn(("bold", "Root cause"), nodes)
+        self.assertIn(("code", "fetch_report"), nodes)
+        self.assertIn(("link", "docs", "https://example.com/doc"), nodes)
+        self.assertIn(("italic", "italic"), nodes)
+        # @Alice inside inline code stays literal code, not an AT element
+        self.assertIn(("code", "not @Alice"), nodes)
+        self.assertEqual(inner, "@Alice Root cause: call fetch_report and check docs italic not @Alice")
+
+    def test_blocks_code_quote_lists_and_headings_parse(self):
+        text = "\n".join([
+            "## Summary",
+            "1. Step one **check**",
+            "2. Step two @Alice",
+            "- Item A",
+            "- Item B",
+            "> Quoted line",
+            "```python",
+            "print(1)",
+            "```",
+        ])
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text(text, mentions=[{"id": "7001", "name": "Alice"}])
+        self.assertTrue(has_rich)
+        self.assertTrue(has_md)
+        self.assertEqual([b[0] for b in blocks], ["line", "ol", "ul", "quote", "code_block"])
+        self.assertEqual(blocks[0][1], [("bold", "Summary")])
+        self.assertEqual(blocks[1][1], 1)
+        self.assertEqual(blocks[1][2][1], [("text", "Step two "), ("at", {"id": "7001", "name": "Alice"})])
+        self.assertEqual(blocks[4], ("code_block", "python", "print(1)"))
+        self.assertIn("1. Step one check", inner)
+
+    def test_unsafe_link_scheme_degrades_to_plain_text(self):
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text("Click [bad](javascript:alert(1))")
+        self.assertFalse(has_rich)
+        self.assertFalse(has_md)
+        self.assertEqual(inner, "Click [bad](javascript:alert(1))")
+        self.assertEqual(blocks, [("line", [("text", "Click [bad](javascript:alert(1))")])])
+
+    def test_unwritten_mention_raises(self):
+        with self.assertRaises(ValueError):
+            parse_markdown_rich_text("**bold** without mention", mentions=[{"id": "7001", "name": "Alice"}])
+
+    def test_overlong_ordered_list_marker_and_nested_fence_info_string(self):
+        # CommonMark limits ordered-list markers to 1-9 digits so protobuf int32 start never overflows.
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text("202611270001. note")
+        self.assertFalse(has_rich)
+        self.assertFalse(has_md)
+        self.assertEqual(blocks, [("line", [("text", "202611270001. note")])])
+        self.assertEqual(inner, "202611270001. note")
+
+        # A line like ```python inside a fenced code block is content, not a closing fence.
+        nested = "```markdown\nExample:\n```python\nprint(1)\n```"
+        blocks, _, has_rich, has_md = parse_markdown_rich_text(nested)
+        self.assertTrue(has_rich)
+        self.assertTrue(has_md)
+        self.assertEqual(blocks, [("code_block", "markdown", "Example:\n```python\nprint(1)")])
+
+    def test_underscore_identifiers_stay_plain_while_word_bounded_underscores_format(self):
+        plain = "snake_case foo_bar_baz _leading_only trailing_only_ 1_2_3"
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text(plain)
+        self.assertFalse(has_rich)
+        self.assertFalse(has_md)
+        self.assertEqual(inner, plain)
+        self.assertEqual(blocks, [("line", [("text", plain)])])
+
+        styled = "_italic_ __bold__ ___both___ ~~strike~~ ***tri***"
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text(styled)
+        self.assertTrue(has_rich)
+        self.assertTrue(has_md)
+        nodes = blocks[0][1]
+        for expected in (("italic", "italic"), ("bold", "bold"), ("bold_italic", "both"),
+                         ("strike", "strike"), ("bold_italic", "tri")):
+            self.assertIn(expected, nodes)
+        self.assertEqual(inner, "italic bold both strike tri")
+
+    def test_bare_urls_stay_plain_and_do_not_split_mentions(self):
+        bare = "See https://example.com/@Alice for details"
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text(bare)
+        self.assertFalse(has_rich)
+        self.assertFalse(has_md)
+        self.assertEqual(inner, bare)
+
+        with self.assertRaises(ValueError):
+            parse_markdown_rich_text(bare, mentions=[{"id": "7001", "name": "Alice"}])
+
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text(
+            "@Alice check https://example.com/@Alice",
+            mentions=[{"id": "7001", "name": "Alice"}],
+        )
+        self.assertTrue(has_rich)
+        self.assertFalse(has_md)
+        self.assertEqual(blocks[0][1], [("at", {"id": "7001", "name": "Alice"}), ("text", " check https://example.com/@Alice")])
+
+    def test_hr_and_gfm_tables_parse_as_markdown_while_pipes_without_sep_stay_plain(self):
+        md = "---\n\n| Col | Val |\n| --- | :---: |\n| a | b |"
+        blocks, inner, has_rich, has_md = parse_markdown_rich_text(md)
+        self.assertTrue(has_rich)
+        self.assertTrue(has_md)
+        self.assertEqual([b[0] for b in blocks], ["hr", "line", "table"])
+        self.assertIn("---", inner)
+        self.assertIn("Col | Val", inner)
+        self.assertIn("a | b", inner)
+
+        _, plain_inner, plain_rich, plain_md = parse_markdown_rich_text("plain | pipes | only")
+        self.assertFalse(plain_rich)
+        self.assertFalse(plain_md)
+        self.assertEqual(plain_inner, "plain | pipes | only")
 
 
 class MuteStateTest(unittest.TestCase):
@@ -292,6 +416,167 @@ class RealTest(unittest.TestCase):
         mock_client.send_msg.assert_not_called()
         mock_client._gateway_post.assert_not_called()
 
+    def test_markdown_and_mentions_build_post_rich_text_and_fallback_on_reject(self):
+        from larkx_persona.real import RealBackend
+        rte_desc = self.full_lark.entities.RichTextElement
+        tags = rte_desc.Tag.DESCRIPTOR.values_by_name
+        self.assertEqual(tags["MARKDOWN"].number, 49)
+        self.assertEqual(rte_desc.MarkdownProperty.DESCRIPTOR.fields_by_name["content"].number, 1)
+        self.assertEqual(self.full_lark.entities.RichText.DESCRIPTOR.fields_by_name["markdownIds"].number, 15)
+
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.is_thread_chat = lambda chat: False
+        sent = []
+        ok_resp = self.P.PutMessageResponse()
+        ok_resp.message.id = "m_rich"
+        ok_pkt = self.P.Packet(status=0, payload=ok_resp.SerializeToString())
+        backend._client._gateway_post = lambda packet: sent.append(packet) or ok_pkt.SerializeToString()
+
+        # Pure Markdown without @mentions goes in a single native MARKDOWN(49) POST(type=2) element.
+        pure_md = "# Heading\n\n`snake_case` **bold** ~~old~~\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```python\nprint(1)\n```"
+        self.assertEqual(backend.send("6001", pure_md, None), "m_rich")
+        pure_req = self.full_lark.messages.PutMessageRequest()
+        pure_req.ParseFromString(sent[0].payload)
+        self.assertEqual(pure_req.type, 2)
+        self.assertEqual(pure_req.content.title, "")
+        self.assertTrue(pure_req.content.HasField("title"))
+        pure_rich = pure_req.content.richText
+        self.assertEqual(pure_rich.version, 1)
+        self.assertEqual([pure_rich.elements.dictionary[eid].tag for eid in pure_rich.elementIds], [49])
+        self.assertEqual(list(pure_rich.markdownIds), list(pure_rich.elementIds))
+        md_prop = rte_desc.MarkdownProperty()
+        md_prop.ParseFromString(pure_rich.elements.dictionary[pure_rich.elementIds[0]].property)
+        self.assertEqual(md_prop.content, pure_md)
+
+        # Markdown with explicit @mentions mixes MARKDOWN(49) for non-mention blocks with P(3)+AT(5) on mention lines.
+        sent.clear()
+        mixed = "\n".join([
+            "## Summary",
+            "@Example **重要** `cmd` [文档](https://example.com/a)",
+            "- @Example follow up",
+            "```python",
+            'print("@Example")',
+            "```",
+            "| Owner | Task |",
+            "| --- | --- |",
+            "| @Example | ship |",
+        ])
+        self.assertEqual(backend.send("6001", mixed, None, mentions=[{"id": "7001", "name": "Example"}]), "m_rich")
+        full = self.full_lark.messages.PutMessageRequest()
+        full.ParseFromString(sent[0].payload)
+        self.assertEqual(full.type, 2)
+        self.assertEqual(full.content.title, "")
+        self.assertEqual(list(full.atUserIdList), [7001])
+        rich = full.content.richText
+        for eid, el in rich.elements.dictionary.items():
+            self.assertTrue(el.HasField("property"), f"element {eid} (tag={el.tag}) missing property field")
+        top_tags = [rich.elements.dictionary[eid].tag for eid in rich.elementIds]
+        # ## Summary stays MARKDOWN(49), then two mention lines become P(3), closed fence stays MARKDOWN(49),
+        # and the mention-bearing table emits P(3) header + P(3) row.
+        self.assertEqual(top_tags, [49, 3, 3, 49, 3, 3])
+        self.assertEqual(len(rich.markdownIds), 2)
+        self.assertEqual(len(rich.atIds), 3)
+        self.assertEqual(len(rich.anchorIds), 1)
+        p_el = rich.elements.dictionary[rich.elementIds[1]]
+        child_tags = [rich.elements.dictionary[cid].tag for cid in p_el.childIds]
+        self.assertEqual(child_tags, [5, 1, 1, 1, 1, 1, 6, 1])
+        self.assertEqual(dict(rich.elements.dictionary[p_el.childIds[2]].style), {"fontWeight": "bold"})
+        self.assertEqual(dict(rich.elements.dictionary[p_el.childIds[4]].style), {"backgroundColor": "#eff0f1", "color": "#1f2329"})
+        fenced_prop = rte_desc.MarkdownProperty()
+        fenced_prop.ParseFromString(rich.elements.dictionary[rich.elementIds[3]].property)
+        self.assertIn('print("@Example")', fenced_prop.content)
+
+        # Explicit gateway rejection (non-zero Packet.status, negative msg_id, or 4xx) falls back to inline TEXT(4),
+        # and if still rejected, to plain TEXT(4) preserving @mentions.
+        sent.clear()
+        err_pkt = self.P.Packet(status=500)
+        neg_resp = self.P.PutMessageResponse()
+        neg_resp.message.id = "-1"
+        neg_pkt = self.P.Packet(status=0, payload=neg_resp.SerializeToString())
+        responses = iter([err_pkt.SerializeToString(), neg_pkt.SerializeToString(), ok_pkt.SerializeToString()])
+        backend._client._gateway_post = lambda packet: sent.append(packet) or next(responses)
+        self.assertEqual(backend.send("6001", "@Example **重要** ~~x~~", None, mentions=[{"id": "7001", "name": "Example"}]), "m_rich")
+        self.assertEqual(len(sent), 3)
+        inline_fb = self.full_lark.messages.PutMessageRequest()
+        inline_fb.ParseFromString(sent[1].payload)
+        self.assertEqual(inline_fb.type, 4)
+        self.assertEqual([inline_fb.content.richText.elements.dictionary[e].tag for e in inline_fb.content.richText.elementIds], [5, 1, 1, 1, 1])
+        self.assertEqual(dict(inline_fb.content.richText.elements.dictionary[inline_fb.content.richText.elementIds[2]].style), {"fontWeight": "bold"})
+        self.assertEqual(dict(inline_fb.content.richText.elements.dictionary[inline_fb.content.richText.elementIds[4]].style), {"textDecoration": "lineThrough"})
+        plain_fb = self.full_lark.messages.PutMessageRequest()
+        plain_fb.ParseFromString(sent[2].payload)
+        self.assertEqual(plain_fb.type, 4)
+        self.assertEqual([plain_fb.content.richText.elements.dictionary[e].tag for e in plain_fb.content.richText.elementIds], [5, 1])
+        self.assertEqual(list(plain_fb.atUserIdList), [7001])
+
+        # HTTP 5xx responses may already have delivered the message: never retry with new cids.
+        class HttpErr(Exception):
+            def __init__(self, code):
+                self.response = mock.Mock(status_code=code, content=b"")
+
+        for code in (500, 502, 503, 504):
+            sent.clear()
+            def fail_5xx(packet, status=code):
+                sent.append(packet)
+                raise HttpErr(status)
+            backend._client._gateway_post = fail_5xx
+            self.assertIsNone(backend.send("6001", "**uncertain**", None))
+            self.assertEqual(len(sent), 1)
+
+        # HTTP 400 is an explicit rejection before delivery and does fall back.
+        sent.clear()
+        calls = iter([HttpErr(400), ok_pkt.SerializeToString()])
+        def fail_400_then_ok(packet):
+            sent.append(packet)
+            nxt = next(calls)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+        backend._client._gateway_post = fail_400_then_ok
+        self.assertEqual(backend.send("6001", "**bold**", None), "m_rich")
+        self.assertEqual(len(sent), 2)
+
+    def test_markdown_post_roundtrip_decodes_tag49_and_blocks_agent_loop(self):
+        from larkx_persona.connector import AGENT_PREFIX, AGENT_SUFFIX, Connector
+        from larkx_persona.real import RealBackend
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.is_thread_chat = lambda chat: False
+        sent = []
+        ok_resp = self.P.PutMessageResponse()
+        ok_resp.message.id = "m_rt"
+        ok_pkt = self.P.Packet(status=0, payload=ok_resp.SerializeToString())
+        backend._client._gateway_post = lambda packet: sent.append(packet) or ok_pkt.SerializeToString()
+
+        pure_reply = "## Done\n- checked `snake_case`\n\n" + AGENT_SUFFIX
+        mixed_reply = "## Update\n@Example please review [PR](https://example.com/1)\n\n" + AGENT_SUFFIX
+        mixed_blanks = "## Header\n\n@Example line 1\n\n@Example line 2\n\n" + AGENT_SUFFIX
+        cases = [
+            (pure_reply, (), "pure"),
+            (mixed_reply, ({"id": "7001", "name": "Example"},), "mixed"),
+            (mixed_blanks, ({"id": "7001", "name": "Example"},), "mixed_blanks"),
+        ]
+        for body, mentions, label in cases:
+            with self.subTest(case=label):
+                sent.clear()
+                self.assertEqual(backend.send("6001", body, None, mentions=mentions), "m_rt")
+                req = self.full_lark.messages.PutMessageRequest()
+                req.ParseFromString(sent[0].payload)
+                self.assertEqual(req.type, 2)
+                pc = self.full_lark.entities.PostContent(title=req.content.title, richText=req.content.richText)
+                raw = self.frame([self.message("9099", 2, pc.SerializeToString())])
+                m = self.normalized(raw)[0]
+                self.assertTrue(m["text"].rstrip().endswith(AGENT_SUFFIX), f"missing suffix in {m['text']!r}")
+                self.assertNotIn("\n\n\n", m["markdown"])
+                fake_conn = type("C", (), {"suffix": AGENT_SUFFIX, "prefix": AGENT_PREFIX, "mention": True,
+                                           "store": type("S", (), {"claimed": lambda *_: False})()})()
+                self.assertIsNone(Connector._agent_request(fake_conn, m, "7001"))
+                expected_spans = body.count("@Example") if mentions else 0
+                self.assertEqual(len(m["mentions"]), expected_spans)
+                for sp in m["mentions"]:
+                    self.assertEqual(m["text"][sp["start"]:sp["end"]], "@Example")
+
     def test_no_mentions_keeps_the_original_send_path(self):
         from larkx_persona.real import RealBackend
         backend = RealBackend(ROOT, self.home.name, "feishu")
@@ -299,8 +584,129 @@ class RealTest(unittest.TestCase):
         mock_client.send_msg.return_value = "m1"
         self.assertEqual(backend.send("6001", "@Example hi", None), "m1")
         mock_client.send_msg.assert_called_once_with("@Example hi", "6001", root_id=None)
+        mock_client.send_msg.reset_mock()
+        mock_client.send_msg.return_value = "m2"
+        self.assertEqual(backend.send("6001", "thread reply", "9001", reply_in_thread=True), "m2")
+        mock_client.send_msg.assert_called_once_with("thread reply", "6001", root_id="9001")
         for method in ("create_chat", "search", "history", "chat_info", "user_name", "chat_members", "download"):
             self.assertTrue(callable(getattr(backend, method)), method)
+
+    def test_reply_in_thread_false_without_mentions_sends_quoted_reply_in_main_chat(self):
+        from larkx_persona.real import RealBackend
+        from larkx.proto import lark_all_pb2 as L
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.send_msg = mock.Mock(side_effect=AssertionError("send_msg must not be used for quote-only replies"))
+        backend._client.is_thread_chat = mock.Mock(side_effect=AssertionError("is_thread_chat is unnecessary when reply_in_thread is False"))
+        sent = []
+        resp = self.P.PutMessageResponse()
+        resp.message.id = "9002"
+        response = self.P.Packet(payload=resp.SerializeToString())
+        backend._client._gateway_post = lambda packet: sent.append(packet) or response.SerializeToString()
+
+        self.assertEqual(backend.send("6001", "quoted answer", "9001", reply_in_thread=False), "9002")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].cmd, 5)
+        req = self.P.PutMessageRequest()
+        req.ParseFromString(sent[0].payload)
+        full = L.messages.PutMessageRequest()
+        full.ParseFromString(sent[0].payload)
+        self.assertEqual((req.type, req.chatId, req.rootId, req.parentId), (4, "6001", "9001", "9001"))
+        self.assertFalse(req.isReplyInThread)
+        self.assertFalse(req.HasField("isReplyInThread"))
+        self.assertFalse(full.isReplyInThread)
+        self.assertFalse(full.HasField("isReplyInThread"))
+        self.assertEqual(list(full.atUserIdList), [])
+        self.assertEqual(list(req.content.richText.atIds), [])
+        self.assertEqual(req.content.richText.innerText, "quoted answer")
+        self.assertEqual(len(req.content.richText.elementIds), 1)
+        el = req.content.richText.elements.dictionary[req.content.richText.elementIds[0]]
+        self.assertEqual(el.tag, 1)
+        tp = self.P.TextProperty()
+        tp.ParseFromString(el.property)
+        self.assertEqual(tp.content, "quoted answer")
+
+    def test_reply_in_thread_false_with_mentions_omits_thread_flag_and_keeps_mentions(self):
+        from larkx_persona.real import RealBackend
+        from larkx.proto import lark_all_pb2 as L
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.is_thread_chat = mock.Mock(side_effect=AssertionError("is_thread_chat is unnecessary when reply_in_thread is False"))
+        sent = []
+        resp = self.P.PutMessageResponse()
+        resp.message.id = "9003"
+        response = self.P.Packet(payload=resp.SerializeToString())
+        backend._client._gateway_post = lambda packet: sent.append(packet) or response.SerializeToString()
+
+        msg_id = backend.send(
+            "6001", "@Example quoted answer", "9001",
+            mentions=[{"id": "7001", "name": "Example"}], reply_in_thread=False,
+        )
+        self.assertEqual(msg_id, "9003")
+        full = L.messages.PutMessageRequest()
+        full.ParseFromString(sent[0].payload)
+        self.assertEqual((full.chatId, full.rootId, full.parentId), ("6001", "9001", "9001"))
+        self.assertFalse(full.isReplyInThread)
+        self.assertFalse(full.HasField("isReplyInThread"))
+        self.assertEqual(list(full.atUserIdList), [7001])
+        self.assertEqual(len(full.content.richText.atIds), 1)
+        self.assertEqual(full.content.richText.innerText, "@Example quoted answer")
+
+    def test_reply_in_thread_true_with_mentions_respects_regular_and_topic_chats(self):
+        from larkx_persona.real import RealBackend
+        from larkx.proto import lark_all_pb2 as L
+        for is_topic_chat, expect_thread in ((False, True), (True, False)):
+            with self.subTest(is_topic_chat=is_topic_chat):
+                backend = RealBackend(ROOT, self.home.name, "feishu")
+                backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+                backend._client.is_thread_chat = lambda chat, flag=is_topic_chat: flag
+                sent = []
+                resp = self.P.PutMessageResponse()
+                resp.message.id = "9004"
+                response = self.P.Packet(payload=resp.SerializeToString())
+                backend._client._gateway_post = lambda packet: sent.append(packet) or response.SerializeToString()
+                msg_id = backend.send(
+                    "6001", "@Example in thread", "9001",
+                    mentions=[{"id": "7001", "name": "Example"}], reply_in_thread=True,
+                )
+                self.assertEqual(msg_id, "9004")
+                full = L.messages.PutMessageRequest()
+                full.ParseFromString(sent[0].payload)
+                self.assertEqual((full.rootId, full.parentId), ("9001", "9001"))
+                self.assertIs(full.isReplyInThread, expect_thread)
+                self.assertIs(full.HasField("isReplyInThread"), expect_thread)
+
+    def test_reply_in_thread_false_with_markdown_and_plain_fallback_omits_thread_flag(self):
+        from larkx_persona.real import RealBackend
+        from larkx.proto import lark_all_pb2 as L
+        backend = RealBackend(ROOT, self.home.name, "feishu")
+        backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+        backend._client.send_msg = mock.Mock(side_effect=AssertionError("send_msg must not be used when reply_in_thread is False"))
+        backend._client.is_thread_chat = mock.Mock(side_effect=AssertionError("is_thread_chat is unnecessary when reply_in_thread is False"))
+        sent = []
+        rejected_pkt = self.P.Packet(status=1, payload=b"").SerializeToString()
+        ok_resp = self.P.PutMessageResponse()
+        ok_resp.message.id = "9005"
+        ok_pkt = self.P.Packet(status=0, payload=ok_resp.SerializeToString()).SerializeToString()
+        # Reject POST MARKDOWN(49) and inline TEXT(4) fallback so the final plain fallback runs too.
+        replies = iter([rejected_pkt, rejected_pkt, ok_pkt])
+        backend._client._gateway_post = lambda packet: sent.append(packet) or next(replies)
+
+        self.assertEqual(backend.send("6001", "**bold** answer", "9001", reply_in_thread=False), "9005")
+        self.assertEqual(len(sent), 3)
+        for pkt in sent:
+            full = L.messages.PutMessageRequest()
+            full.ParseFromString(pkt.payload)
+            self.assertEqual((full.chatId, full.rootId, full.parentId), ("6001", "9001", "9001"))
+            self.assertFalse(full.isReplyInThread)
+            self.assertFalse(full.HasField("isReplyInThread"))
+        first = L.messages.PutMessageRequest()
+        first.ParseFromString(sent[0].payload)
+        self.assertEqual(first.type, 2)
+        last = L.messages.PutMessageRequest()
+        last.ParseFromString(sent[-1].payload)
+        self.assertEqual(last.type, 4)
+        self.assertEqual(last.content.richText.innerText, "**bold** answer")
 
     def test_chat_members_parses_humans_bots_nicknames_and_pagination(self):
         from larkx_persona.real import RealBackend

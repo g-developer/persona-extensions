@@ -40,16 +40,20 @@ type personMerger interface {
 // v4Action handles the v4 pages' actions; handled false leaves the action to the older pages. Call it without the
 // store's lock; it takes it for changes.
 func (a *app) v4Action(ctx context.Context, s *page, act string, values map[string]string, t tr) (toast string, handled bool, err error) {
+	if isRulebookAction(act) {
+		return a.rulebookAction(ctx, s, act, values, t)
+	}
 	c := a.c
 	switch {
 	case act == "facet":
-		s.Facet, s.Sub, s.Open = values["facet"], "", ""
+		s.Facet, s.Sub, s.Open, s.FB = values["facet"], "", "", ""
 		return "", true, nil
 	case act == "check":
-		s.Check, s.Sub, s.Open = values["check"], "", ""
+		s.Check, s.Sub, s.Open, s.FB = values["check"], "", "", ""
 		return "", true, nil
 	case act == "people:search":
 		s.Query = strings.TrimSpace(values["q"])
+		s.FB = ""
 		return "", true, nil
 	}
 	write := func(f func(st *store.State) (bool, error)) error {
@@ -238,7 +242,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			if err := c.SetPersonFocus(who, personName(st, who, t), wantFocus); err != nil {
 				return false, err
 			}
-			people.RefreshFocusTiers(st.Contacts, c.Cfg.FocusLimit(), a.localDay())
+			people.RefreshFocusTiers(c.St.MutateContacts(), c.Cfg.FocusLimit(), a.localDay())
 			return false, nil
 		})
 		if err == nil {
@@ -457,7 +461,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			return t.s("选一个人", "Pick someone"), true, nil
 		}
 		err = write(func(st *store.State) (bool, error) {
-			people.Set(st.Contacts, who, personName(st, who, t), choice, time.Now().In(c.Loc).Format("2006-01-02"))
+			people.Set(c.St.MutateContacts(), who, personName(st, who, t), choice, time.Now().In(c.Loc).Format("2006-01-02"))
 			return choice == people.Removed, nil
 		})
 		toast = map[string]string{people.Added: t.s("加到名单了", "Added to the list"), people.Removed: t.s("移出名单了", "Removed from the list")}[choice]

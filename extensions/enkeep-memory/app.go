@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/rulebook"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -75,9 +77,47 @@ type app struct {
 	flushingForget         bool                // true while a flushForgottenSources batch is executing
 	forgetWG               sync.WaitGroup      // tracks active flushForgottenSources workers
 	onForgetBatch          func(sources []string, removed int, err error)
+	pubMu                  sync.Mutex            // protects singleflight coalescing async onPublish & pool-warm workers
+	pubLatest              *store.State          // latest snapshot pending async overview/portrait refresh
+	pubDirty               bool                  // true when pubLatest has not yet been picked up by runPublishWorker
+	pubRunning             bool                  // true while the single runPublishWorker goroutine is active
+	pubClosed              bool                  // set by Close()/Stop() to prevent new timers/workers during shutdown
+	pubDebounce            time.Duration         // defaults to publishRefreshDebounceDefault; <0 skips debounce in tests
+	pubTimer               *time.Timer           // coalescing debounce timer before launching runPublishWorker
+	pubDoneCh              chan struct{}         // broadcast channel closed whenever pubGenDone advances or closes
+	pubGenQueued           uint64                // monotonic counter incremented on each onPublish enqueue
+	pubGenDone             uint64                // highest queued generation completed by runPublishWorker
+	pubWG                  sync.WaitGroup        // tracks active runPublishWorker goroutine
+	warmPending            *store.State          // latest snapshot queued for standalone warmMemoryPoolAsync
+	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
+	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
+	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
+	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
+	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
+	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
+	idleReclaimDelay       time.Duration         // defaults to idleReclaimDelayDefault (30s); overridable in tests
+	idleReclaimFn          func(phase string) bool
+	idleReclaimWG          sync.WaitGroup
+	rbMu                   sync.Mutex             // protects lazily initialized managed rulebook service
+	rb                     *rulebook.Service      // zero-local-SSOT managed rulebook service + in-memory short cache
+	rbFBMu                 sync.Mutex             // protects transient in-memory UI feedback banners for rulebook actions
+	rbFB                   map[string]*rbFeedback // feedback id -> structured write feedback (never persisted to disk)
+	rbFBOrder              []string               // FIFO order for bounded feedback eviction
+	rbFBSeq                uint64                 // monotonic feedback id sequence
+	rbJobsMu               sync.Mutex             // protects rulebook-jobs worker lifecycle
+	rbJobsExecMu           sync.Mutex             // serializes rulebook-jobs pending directory execution
+	rbJobsClosed           bool                   // set by Close() before waiting on rbJobsWG
+	rbJobsCancel           context.CancelFunc     // cancels active rulebook-jobs polling goroutine
+	rbJobsWG               sync.WaitGroup         // tracks active rulebook-jobs polling goroutine
+	rbJobsInterval         time.Duration          // defaults to rulebookJobPollInterval (5s); overridable in tests
+	mainSessionResolver    func(context.Context) (string, error)
 }
 
-const kbForgottenDebounceDefault = 5 * time.Second
+const (
+	kbForgottenDebounceDefault    = 5 * time.Second
+	publishRefreshDebounceDefault = 50 * time.Millisecond
+	idleReclaimDelayDefault       = 30 * time.Second
+)
 
 func newApp() *app { return &app{} }
 
@@ -93,10 +133,15 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 			return nil, err
 		}
 	}
+	installOpsTerms(dir) // before the store loads: classification reads the deployment's own ops terms
+	if fi, serr := os.Stat(filepath.Join(dir, "state.json")); serr == nil && fi.Size() > 0 {
+		memguard.PrepareStartupLimit(fi.Size())
+	}
 	st, err := store.Open(dir)
 	if err != nil {
 		return nil, err
 	}
+	memguard.ConvergeAfterStartup()
 	tz := cfg.Timezone
 	if tz == "" {
 		tz = in.Hub.Timezone
@@ -182,9 +227,154 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	go a.migrate(ctx)
 	if !a.member {
 		go a.schedule(ctx)
+		a.startRulebookJobWorker(ctx)
 	}
+	go func() {
+		<-ctx.Done()
+		a.Close()
+	}()
 	// The connector the manifest declares (the rerun tools, tools.go), said back to the hub as the program's own.
 	return map[string]any{"connectors": manifestConnectors()}, nil
+}
+
+func (a *app) isClosed() bool {
+	if a == nil {
+		return true
+	}
+	a.pubMu.Lock()
+	closed := a.pubClosed
+	a.pubMu.Unlock()
+	return closed
+}
+
+// Stop stops background async refresh/debounce timers and waits gracefully for all background workers to exit.
+func (a *app) Stop() {
+	a.Close()
+}
+
+// Close stops pending timers and waits gracefully for all async publish/warm/forget/flush workers so shutdown
+// and tests never leak goroutines or race with temporary directory cleanup.
+func (a *app) Close() {
+	if a == nil {
+		return
+	}
+	a.pubMu.Lock()
+	a.pubClosed = true
+	if a.pubTimer != nil {
+		a.pubTimer.Stop()
+		a.pubTimer = nil
+	}
+	a.pubLatest = nil
+	a.pubDirty = false
+	a.warmPending = nil
+	a.notifyPubWaitersLocked()
+	a.pubMu.Unlock()
+
+	a.forgetMu.Lock()
+	if a.forgetTimer != nil {
+		a.forgetTimer.Stop()
+		a.forgetTimer = nil
+	}
+	clear(a.pendingForget)
+	a.forgetMu.Unlock()
+
+	a.idleReclaimMu.Lock()
+	a.idleReclaimClosed = true
+	if a.idleReclaimTimer != nil {
+		a.idleReclaimTimer.Stop()
+		a.idleReclaimTimer = nil
+	}
+	a.idleReclaimMu.Unlock()
+
+	a.rbJobsMu.Lock()
+	a.rbJobsClosed = true
+	if a.rbJobsCancel != nil {
+		a.rbJobsCancel()
+		a.rbJobsCancel = nil
+	}
+	a.rbJobsMu.Unlock()
+
+	a.pubWG.Wait()
+	a.warmWG.Wait()
+	a.forgetWG.Wait()
+	a.shownWG.Wait()
+	a.dirtyWG.Wait()
+	a.idleReclaimWG.Wait()
+	a.rbJobsWG.Wait()
+}
+
+// cancelIdleReclaim stops any pending one-shot idle reclaim timer when new write activity starts.
+func (a *app) cancelIdleReclaim() {
+	if a == nil {
+		return
+	}
+	a.idleReclaimMu.Lock()
+	if a.idleReclaimTimer != nil {
+		a.idleReclaimTimer.Stop()
+		a.idleReclaimTimer = nil
+	}
+	a.idleReclaimMu.Unlock()
+}
+
+// reclaimOrScheduleIdle attempts an immediate memguard.Reclaim; if skipped by cooldown, it arms a single
+// one-shot timer (default 30s) that runs memguard.Reclaim("idle") once without spinning or repeating.
+func (a *app) reclaimOrScheduleIdle(phase string) {
+	if a == nil || a.isClosed() {
+		return
+	}
+	a.idleReclaimMu.Lock()
+	if a.idleReclaimClosed {
+		a.idleReclaimMu.Unlock()
+		return
+	}
+	fn := a.idleReclaimFn
+	if fn == nil {
+		fn = memguard.Reclaim
+	}
+	if a.idleReclaimTimer != nil {
+		a.idleReclaimTimer.Stop()
+		a.idleReclaimTimer = nil
+	}
+	delay := a.idleReclaimDelay
+	if delay <= 0 {
+		delay = idleReclaimDelayDefault
+	}
+	a.idleReclaimMu.Unlock()
+
+	if fn(phase) {
+		return
+	}
+	a.idleReclaimMu.Lock()
+	if a.idleReclaimClosed || a.isClosed() {
+		a.idleReclaimMu.Unlock()
+		return
+	}
+	if a.idleReclaimTimer != nil {
+		a.idleReclaimTimer.Stop()
+	}
+	a.idleReclaimTimer = time.AfterFunc(delay, a.runIdleReclaim)
+	a.idleReclaimMu.Unlock()
+}
+
+func (a *app) runIdleReclaim() {
+	a.idleReclaimMu.Lock()
+	a.idleReclaimTimer = nil
+	if a.idleReclaimClosed || a.isClosed() {
+		a.idleReclaimMu.Unlock()
+		return
+	}
+	fn := a.idleReclaimFn
+	if fn == nil {
+		fn = memguard.Reclaim
+	}
+	a.idleReclaimWG.Add(1)
+	a.idleReclaimMu.Unlock()
+	defer a.idleReclaimWG.Done()
+
+	if a.runningNow() != "" {
+		return
+	}
+	fn("idle")
 }
 
 // manifestConnectors is the manifest's contributes.connectors, as written there.
@@ -782,6 +972,7 @@ func (a *app) finishRun(fn func()) {
 			fn()
 		}
 		a.mu.Unlock()
+		a.reclaimOrScheduleIdle("run_done")
 		return
 	}
 }
@@ -959,12 +1150,59 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 			}
 		}
 	case hubapi.LedgerChanged:
-		// An owner's "wrong" mark on a ledger entry (persona #13106): a hint only. The next read of the ledger leaves the
-		// entry out, so its quote no longer verifies anything. Subscribed once a hub with the ledger is deployed (the
-		// manifest cannot name the event before: a hub that does not know it refuses the manifest).
-		a.c.LedgerChanged()
+		// An owner's "wrong" mark or managed rulebook update on a ledger entry: forget cached ledger reads and
+		// immediately invalidate the in-memory rulebook short cache so subsequent reads reflect the Hub SSOT.
+		if a.c != nil {
+			a.c.LedgerChanged()
+		}
+		var ev struct {
+			Rulebook string `json:"rulebook"`
+		}
+		if len(params) > 0 && json.Unmarshal(params, &ev) == nil && strings.TrimSpace(ev.Rulebook) != "" {
+			a.invalidateRulebookCache(strings.TrimSpace(ev.Rulebook))
+		} else {
+			a.invalidateRulebookCache("")
+		}
 	}
 	return nil, nil
+}
+
+// rulebookService returns the stateless managed-rulebook orchestration service backed by the Hub RPC client
+// and an in-memory short read cache (never persisting local SSOT files).
+func (a *app) rulebookService() *rulebook.Service {
+	a.rbMu.Lock()
+	defer a.rbMu.Unlock()
+	if a.rb != nil {
+		return a.rb
+	}
+	var client hubapi.RulebookClient
+	if rc, ok := a.hubAPI.(hubapi.RulebookClient); ok && rc != nil {
+		client = rc
+	} else if a.hub != nil {
+		client = &hubapi.HTTP{Call: a.hub.Call}
+	}
+	var mdl model.Model
+	loc := a.hubLoc
+	if a.c != nil {
+		mdl = a.c.Model
+		if a.c.Loc != nil {
+			loc = a.c.Loc
+		}
+	}
+	svc := rulebook.NewService(client, mdl, loc)
+	svc.Logf = a.logf
+	a.rb = svc
+	return svc
+}
+
+// invalidateRulebookCache clears the in-memory rulebook read cache immediately (empty slug clears all rulebooks).
+func (a *app) invalidateRulebookCache(slug string) {
+	a.rbMu.Lock()
+	svc := a.rb
+	a.rbMu.Unlock()
+	if svc != nil {
+		svc.InvalidateCache(slug)
+	}
 }
 
 // enqueueForget coalesces bursts of kb.forgotten notifications over forgetDebounce (default 5s)
@@ -1134,10 +1372,15 @@ func (a *app) reloadLedger() {
 	if a.led == nil {
 		return
 	}
+	prev := a.ledgerSnapshot()
 	if err := a.led.Reload(); err != nil {
 		log.Printf("enkeep-memory: ledger reload: %v", err)
+		return
 	}
-	a.invalidateMemoryCaches()
+	next := a.ledgerSnapshot()
+	if next != prev && (prev == nil || next == nil || prev.UpdatedAt != next.UpdatedAt || len(prev.Rules) != len(next.Rules)) {
+		a.invalidateMemoryCaches()
+	}
 }
 
 func (a *app) ledgerResidentItems() []entry.ResidentLedgerItem {
@@ -1165,7 +1408,10 @@ func (a *app) openPortrait(dir string) {
 		return
 	}
 	if pt != nil {
-		a.setPortrait(pt)
+		prev := a.portraitLoadedSnapshot()
+		if prev == nil || pt.GeneratedAt != prev.GeneratedAt || pt.BasisHash != prev.BasisHash || pt.Mode != prev.Mode {
+			a.setPortrait(pt)
+		}
 	}
 }
 
@@ -1216,7 +1462,10 @@ func (a *app) portraitRefreshLight(st *store.State) {
 		return
 	}
 	if pt != nil {
-		a.setPortrait(pt)
+		prev := a.portraitLoadedSnapshot()
+		if prev == nil || pt.GeneratedAt != prev.GeneratedAt || pt.BasisHash != prev.BasisHash || pt.Mode != prev.Mode {
+			a.setPortrait(pt)
+		}
 	}
 }
 

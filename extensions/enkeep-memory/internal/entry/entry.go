@@ -8,9 +8,13 @@
 package entry
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/opsterms"
 )
 
 // Facet is one of the six things the curator is for, plus the people the user deals with (⑤′). They are equal: no
@@ -183,8 +187,9 @@ type Evidence struct {
 	Seq     int    `json:"seq,omitempty"`     // agent session item sequence, when it came from items
 	Speaker string `json:"speaker,omitempty"` // the display name as written
 	Who     string `json:"who,omitempty"`     // WhoSelf, "person:<id>" or "" (unresolved)
-	Role    string `json:"role,omitempty"`    // voice.Role*: user, assistant, agent_draft, bot, other
-	Quote   string `json:"quote"`
+	Role     string `json:"role,omitempty"`  // voice.Role*: user, assistant, agent_draft, bot, other
+	Quote    string `json:"quote,omitempty"` // original words when inline; omitted when externalized to quotes-v3.jsonl
+	QuoteRef string `json:"qr,omitempty"`    // content-addressed key in quotes-v3.jsonl when Quote is externalized
 	// Reported: the line talks about the entry's subject (someone else speaking of a person), not by them.
 	Reported bool `json:"reported,omitempty"`
 	// v0.5 source-authority, attribution, space, and revision provenance fields (all optional for 0.4.3 compatibility).
@@ -195,6 +200,21 @@ type Evidence struct {
 	Space          string           `json:"space,omitempty"`
 	SourceRev      string           `json:"source_rev,omitempty"`
 	MinutesVersion int              `json:"minutes_version,omitempty"`
+}
+
+// HasQuote reports whether ev carries a quote either inline or externalized in quotes-v3.jsonl.
+func (ev Evidence) HasQuote() bool {
+	return ev.Quote != "" || ev.QuoteRef != ""
+}
+
+// QuoteRefFor returns the deterministic, collision-resistant content key for a non-empty quote string
+// stored in the quotes-v3.jsonl sidecar (72-bit truncated SHA-256 encoded as 12 base64url ASCII chars).
+func QuoteRefFor(quote string) string {
+	if quote == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(quote))
+	return base64.RawURLEncoding.EncodeToString(sum[:9])
 }
 
 // Impact is the real check that replaced "≥8 characters" (5.0): which assistant action changes, at which moment,
@@ -421,14 +441,15 @@ var (
 		`|\b[A-Z][A-Z0-9_]{2,}_(KEY|TOKEN|URL|HOST|PORT|DIR|PATH|ENV|HOME|CONFIG|SECRET)\b` +
 		`|\borigin/(main|master)\b|\b(worktree|squash[- ]?merge|cherry-pick|dockerfile|makefile|workflow\.yml)\b`)
 
-	// opsRunbookInfraRe detects concrete hostnames, infra services, agent engines, platform tools and API mechanics.
+	// opsRunbookInfraRe detects generic infra services, agent engines, platform tools and API mechanics. It holds no
+	// deployment-specific names: a deployment's own hosts, private services and internal tools come from its local
+	// ops term list (internal/opsterms), consulted beside these patterns.
 	opsRunbookInfraRe = regexp.MustCompile(`(?i)` +
-		`\b[a-z0-9]+-(wsl|vps|nas|mac|linux|server|node|host|box|vm|prod|staging|ci)\b` +
-		`|localhost:\d+|127\.0\.0\.1|\b\d{1,3}(?:\.\d{1,3}){3}:\d+\b` +
-		`|\b(wsl2?|vps|nas|ec2|s3|rds|k8s|kubernetes|nginx|caddy|systemd|tailscale|wireguard|cloudflare|` +
+		`localhost:\d+|127\.0\.0\.1|\b\d{1,3}(?:\.\d{1,3}){3}:\d+\b` +
+		`|\b(wsl2?|vps|nas|ec2|s3|rds|k8s|kubernetes|nginx|caddy|systemd|vpn|wireguard|cdn|` +
 		`postgres(ql)?|redis|mysql|mongodb|mac\s*mini|ubuntu|debian|centos|alpine|jump[- ]?host|bastion)\b` +
 		`|\b(herdr|orca|tern|paseo|codex|claude\s*code|opencode|cursor|aider|copilot|` +
-		`1password|bitwarden|keychain|email-relay|personad|persona-link|mcp|webhook|oauth|jwt|grpc|websocket|` +
+		`password\s*manager|keychain|personad|persona-link|mcp|webhook|oauth|jwt|grpc|websocket|` +
 		`http\s*[45]\d\d|rate\s*limit|api\s*(key|token|limit|quota|endpoint)|rest\s*api|graphql|cron(tab)?|launchd)\b` +
 		`|\b(task_plan|agent_start|decisions_query|memory_sources|memory\.entries|kb\.update|kb\.read|` +
 		`ask_user|todo_create|enkeep[-_]memory|persona-extensions|testflight|deriveddata|app\s*store\s*connect)\b`)
@@ -455,6 +476,7 @@ func isConcreteInfraScopeName(name string) bool {
 	}
 	return opsRunbookCommandRe.MatchString(n) ||
 		opsRunbookInfraRe.MatchString(n) ||
+		opsterms.Match(n) ||
 		opsRunbookZHRe.MatchString(n) ||
 		opsScopeInfraRe.MatchString(n)
 }
@@ -493,7 +515,8 @@ func ClassifyOpsRunbook(e *Entry) bool {
 		if strings.TrimSpace(txt) == "" {
 			continue
 		}
-		if opsRunbookCommandRe.MatchString(txt) || opsRunbookInfraRe.MatchString(txt) || opsRunbookZHRe.MatchString(txt) {
+		if opsRunbookCommandRe.MatchString(txt) || opsRunbookInfraRe.MatchString(txt) || opsRunbookZHRe.MatchString(txt) ||
+			opsterms.Match(txt) {
 			return true
 		}
 	}
