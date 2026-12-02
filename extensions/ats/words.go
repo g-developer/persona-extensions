@@ -34,6 +34,8 @@ func failureWords(class, verdict string) string {
 		return "任务本身有问题（仓库或 ref 不对）"
 	case "incomplete":
 		return "Agent 未做完"
+	case "empty_reply":
+		return "Agent 未输出正文"
 	case "", "task_failed":
 		if verdict == VerdictFail {
 			return "没通过验收"

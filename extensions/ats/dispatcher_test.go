@@ -2507,3 +2507,39 @@ func TestReadonlyTaskAutoDeclinesExitPlanMode(t *testing.T) {
 		}
 	})
 }
+
+func TestReadonlyEmptyReplyFailsInsteadOfPassingAcceptance(t *testing.T) {
+	r := newRig(t)
+	one := 1
+	task := r.enqueue(EnqueueInput{
+		Title:             "Readonly empty reply guard",
+		PermissionProfile: PermissionReadonly,
+		AcceptanceCommand: "true",
+		MaxRetries:        &one,
+	})
+	r.tick()
+	r.hub.turnEnds("session-1", "u1", "   \n\t ")
+	r.tick()
+	r.tick()
+
+	got := r.task(task.ID)
+	if slices.Contains(r.nodes.calls, "ats.accept") {
+		t.Fatalf("empty reply reached acceptance: calls=%v", r.nodes.calls)
+	}
+	if got.State != StateQueued || got.FailureReason != "empty_reply" || got.NotBefore == nil {
+		t.Fatalf("after empty reply: state=%s reason=%q not_before=%v", got.State, got.FailureReason, got.NotBefore)
+	}
+
+	r.now = *got.NotBefore
+	r.tick()
+	r.hub.turnEnds("session-2", "u1", "Substantive review completed.")
+	r.tick()
+	r.tick()
+	r.waitAccepted(task.ID, 2)
+	r.tick()
+
+	got = r.task(task.ID)
+	if got.State != StateSucceeded || got.Verdict != VerdictPass {
+		t.Fatalf("expected retry with substantive reply to pass, got %s %s", got.State, got.Verdict)
+	}
+}
