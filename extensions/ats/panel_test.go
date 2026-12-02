@@ -1088,3 +1088,11 @@ func TestBuildPromptReadonlyNoExitPlanMode(t *testing.T) {
 		t.Fatalf("expected readonly buildPrompt to forbid ExitPlanMode, got:\n%s", got)
 	}
 }
+
+func TestLaunchersForSpecMatchesDisplayName(t *testing.T) {
+	got := launchersForSpec("fallback,m4=magpie-m4-local-claude,m1=magpie-nas-claude|magpie-m4-lan-claude", "node-abc", "M4")
+	want := []string{"magpie-m4-local-claude", "fallback"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("launchersForSpec with hub ID + display name = %v, want %v", got, want)
+	}
+}
