@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -495,7 +498,7 @@ func TestProbeLauncherSettingsSearchIsBoundedAndCanBeOverridden(t *testing.T) {
 	check := func(want probeLauncherResult) {
 		t.Helper()
 		got, err := w.probeLauncher(t.Context(), probeLauncherParams{Launcher: "primary"})
-		if err != nil || got != want {
+		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("probe = %+v, %v, want %+v", got, err, want)
 		}
 	}
@@ -608,5 +611,63 @@ func TestPrepareTargetedFetchKeepsRepositoryRefs(t *testing.T) {
 	}
 	if _, err := os.Stat(w.worktree("unsafe-1")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rejected refs left a worktree: %v", err)
+	}
+}
+
+func TestProbeLauncherDynamicModelsCatalog(t *testing.T) {
+	var seenAuth, seenKey, seenPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		seenAuth = r.Header.Get("Authorization")
+		seenKey = r.Header.Get("x-api-key")
+		switch seenPath {
+		case "/v1/models", "/proxy/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"cpa/gpt-6.2-sol"},{"id":"flux/DeepSeek-V4.1-Flash-claude"},{"id":"cpa/gpt-6.2-sol"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	w, _ := newTestWorker(t, t.TempDir())
+	w.launcherSettingsDir = t.TempDir()
+	writeLauncherSettings(t, w.launcherSettingsDir, "magpie-env-settings.json", `{
+		"env": {
+			"ANTHROPIC_BASE_URL": "`+srv.URL+`",
+			"ANTHROPIC_AUTH_TOKEN": "secret-tok",
+			"ANTHROPIC_API_KEY": "secret-key"
+		}
+	}`)
+	res, err := w.probeLauncher(t.Context(), probeLauncherParams{Launcher: "magpie"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantModels := []string{"cpa/gpt-6.2-sol", "flux/DeepSeek-V4.1-Flash-claude"}
+	if !res.Reachable || !res.ModelsKnown || !slices.Equal(res.Models, wantModels) {
+		t.Fatalf("unexpected catalog probe: %+v", res)
+	}
+	if seenPath != "/v1/models" || seenAuth != "Bearer secret-tok" || seenKey != "secret-key" {
+		t.Fatalf("unexpected HTTP request: path=%q auth=%q key=%q", seenPath, seenAuth, seenKey)
+	}
+	raw, _ := json.Marshal(res)
+	if strings.Contains(string(raw), "secret-") {
+		t.Fatalf("probe result leaked credentials: %s", string(raw))
+	}
+
+	// BaseURL ending in /v1 should query /v1/models without doubling /v1/v1/models.
+	writeLauncherSettings(t, w.launcherSettingsDir, "v1base-env-settings.json", `{"env":{"ANTHROPIC_BASE_URL":"`+srv.URL+`/proxy/v1"}}`)
+	res, err = w.probeLauncher(t.Context(), probeLauncherParams{Launcher: "v1base"})
+	if err != nil || !res.Reachable || !res.ModelsKnown || seenPath != "/proxy/v1/models" {
+		t.Fatalf("/v1 suffix probe: %+v err=%v seenPath=%q", res, err, seenPath)
+	}
+
+	// Gateway without /v1/models (404) stays Reachable with ModelsKnown=false.
+	srv404 := httptest.NewServer(http.NotFoundHandler())
+	defer srv404.Close()
+	writeLauncherSettings(t, w.launcherSettingsDir, "legacy-settings.json", `{"base_url":"`+srv404.URL+`"}`)
+	res, err = w.probeLauncher(t.Context(), probeLauncherParams{Launcher: "legacy"})
+	if err != nil || !res.Reachable || res.ModelsKnown {
+		t.Fatalf("404 fallback probe: %+v err=%v", res, err)
 	}
 }

@@ -51,9 +51,20 @@ const (
 )
 
 type launcherProbeState struct {
-	reachable bool
-	until     time.Time
-	err       string
+	reachable   bool
+	until       time.Time
+	err         string
+	models      map[string]struct{}
+	modelsKnown bool
+}
+
+func (s launcherProbeState) supportsModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" || !s.modelsKnown {
+		return true
+	}
+	_, ok := s.models[m]
+	return ok
 }
 
 type dispatcher struct {
@@ -76,14 +87,18 @@ type dispatcher struct {
 	lastRefresh  time.Time
 	wake         chan struct{}
 
-	probeMu    sync.Mutex
-	probeCache map[string]launcherProbeState
+	probeMu            sync.Mutex
+	probeCache         map[string]launcherProbeState
+	modelUnavailable   map[string]time.Time
+	authUnavailable    map[string]time.Time
+	runtimeUnavailable map[string]time.Time
 }
 
 func newDispatcher(q *Queue, api hubAPI, nodes nodeCaller, writer *DecisionWriter, cfg func() ExtConfig, now func() time.Time) *dispatcher {
 	return &dispatcher{q: q, api: api, nodes: nodes, writer: writer, cfg: cfg, now: now,
 		accepted: map[string]acceptResult{}, planDeclines: map[string]int{}, wake: make(chan struct{}, 1),
-		probeCache: map[string]launcherProbeState{}}
+		probeCache: map[string]launcherProbeState{}, modelUnavailable: map[string]time.Time{},
+		authUnavailable: map[string]time.Time{}, runtimeUnavailable: map[string]time.Time{}}
 }
 
 // run is the background loop; it ends with ctx.
@@ -172,6 +187,14 @@ func (d *dispatcher) tick(ctx context.Context) {
 	}
 }
 
+func pruneCooldownMap(m map[string]time.Time, now time.Time) {
+	for k, until := range m {
+		if !now.Before(until) {
+			delete(m, k)
+		}
+	}
+}
+
 // refreshMachines sets the scheduler's slots from the hub's list of computers: the ones the extension's program
 // is switched on for, each with the configured number of tasks at a time.
 func (d *dispatcher) refreshMachines(ctx context.Context) bool {
@@ -182,6 +205,9 @@ func (d *dispatcher) refreshMachines(ctx context.Context) bool {
 			delete(d.probeCache, key)
 		}
 	}
+	pruneCooldownMap(d.modelUnavailable, now)
+	pruneCooldownMap(d.authUnavailable, now)
+	pruneCooldownMap(d.runtimeUnavailable, now)
 	d.probeMu.Unlock()
 
 	cfg := d.cfg()
@@ -214,7 +240,14 @@ func (d *dispatcher) refreshMachines(ctx context.Context) bool {
 			continue
 		}
 		probes.Go(func() {
-			_, slots[i].Degraded, _ = d.resolveHealthyLauncher(pctx, slot.Name, candidates, true)
+			// 探测每条候选以刷新动态模型目录，只要任一网关可达即不算全机降级。
+			anyReachable := false
+			for _, c := range candidates {
+				if d.launcherProbe(pctx, slot.Name, c, true).reachable {
+					anyReachable = true
+				}
+			}
+			slots[i].Degraded = !anyReachable
 		})
 	}
 	probes.Wait()
@@ -310,8 +343,8 @@ func (d *dispatcher) offlineRetryLauncherReady(ctx context.Context, cfg ExtConfi
 		return false
 	}
 	agentType := effectiveAgentType(t.AgentType)
-	_, unreachable, _ := d.resolveTaskLauncher(ctx, cfg, t, machineID, agentType, probe && agentType != "agy")
-	return !unreachable
+	_, errClass, _ := d.resolveTaskLauncher(ctx, cfg, t, machineID, agentType, t.ModelTier, probe && agentType != "agy")
+	return errClass == ""
 }
 
 func (d *dispatcher) machineKeys(machineID string) []string {
@@ -329,30 +362,121 @@ func (d *dispatcher) machineKeys(machineID string) []string {
 	return []string{machineID}
 }
 
-// taskLauncherReady checks non-blockingly against probeCache whether slot has any non-cooling launcher for t.
+func taskCandidates(cfg ExtConfig, t *Task, agentType string, keys ...string) []string {
+	candidates := launchersForSpec(t.Launcher, keys...)
+	if len(candidates) > 0 {
+		return candidates
+	}
+	if agentType == AgentClaude {
+		return cfg.launchersFor(keys...)
+	}
+	return []string{agentType}
+}
+
+func effectiveTaskModel(cfg ExtConfig, t *Task, tier, agentType string) string {
+	if model := strings.TrimSpace(t.Model); model != "" {
+		return model
+	}
+	if agentType == AgentClaude {
+		return strings.TrimSpace(cfg.model(cmpOr(tier, t.ModelTier)))
+	}
+	return ""
+}
+
+func modelCooldownKey(machineID, launcher, model string) string {
+	return machineID + "\x00" + launcher + "\x00" + strings.ToLower(strings.TrimSpace(model))
+}
+
+func scopeCooldownKey(machineID, scope string) string {
+	return machineID + "\x00" + scope
+}
+
+func isCooldownActive(m map[string]time.Time, key string, now time.Time) bool {
+	if len(m) == 0 {
+		return false
+	}
+	until, ok := m[key]
+	return ok && now.Before(until)
+}
+
+func (d *dispatcher) markModelUnavailable(machineID, launcher, model string, ttl time.Duration) {
+	if d == nil || strings.TrimSpace(model) == "" || ttl <= 0 {
+		return
+	}
+	until := d.now().Add(ttl)
+	key := modelCooldownKey(machineID, launcher, model)
+	d.probeMu.Lock()
+	if d.modelUnavailable == nil {
+		d.modelUnavailable = map[string]time.Time{}
+	}
+	d.modelUnavailable[key] = until
+	d.probeMu.Unlock()
+}
+
+func (d *dispatcher) markAuthUnavailable(machineID, scope string, ttl time.Duration) {
+	if d == nil || strings.TrimSpace(scope) == "" || ttl <= 0 {
+		return
+	}
+	until := d.now().Add(ttl)
+	key := scopeCooldownKey(machineID, scope)
+	d.probeMu.Lock()
+	if d.authUnavailable == nil {
+		d.authUnavailable = map[string]time.Time{}
+	}
+	d.authUnavailable[key] = until
+	d.probeMu.Unlock()
+}
+
+func (d *dispatcher) markRuntimeUnavailable(machineID, agentType string, ttl time.Duration) {
+	if d == nil || strings.TrimSpace(agentType) == "" || ttl <= 0 {
+		return
+	}
+	until := d.now().Add(ttl)
+	key := scopeCooldownKey(machineID, agentType)
+	d.probeMu.Lock()
+	if d.runtimeUnavailable == nil {
+		d.runtimeUnavailable = map[string]time.Time{}
+	}
+	d.runtimeUnavailable[key] = until
+	d.probeMu.Unlock()
+}
+
+// candidateReadyLocked evaluates one launcher candidate under d.probeMu.
+func (d *dispatcher) candidateReadyLocked(machineID, launcher, model string, now time.Time) bool {
+	if isCooldownActive(d.authUnavailable, scopeCooldownKey(machineID, launcher), now) {
+		return false
+	}
+	if model != "" && isCooldownActive(d.modelUnavailable, modelCooldownKey(machineID, launcher, model), now) {
+		return false
+	}
+	st, ok := d.probeCache[machineID+"\x00"+launcher]
+	if !ok || !now.Before(st.until) {
+		return true
+	}
+	return st.reachable && st.supportsModel(model)
+}
+
+// taskLauncherReady checks non-blockingly against cached gateway, model, auth, and runtime states.
 // Only acquires d.probeMu so callers may invoke it safely under q.mu.
 func (d *dispatcher) taskLauncherReady(t *Task, slot MachineSlot) bool {
 	if d == nil {
 		return true
 	}
+	cfg := d.cfg()
 	agentType := effectiveAgentType(t.AgentType)
-	candidates := launchersForSpec(t.Launcher, slot.Name, slot.Title)
-	if len(candidates) == 0 {
-		if agentType == AgentClaude {
-			candidates = d.cfg().launchersFor(slot.Name, slot.Title)
-		} else {
-			candidates = []string{agentType}
-		}
-	}
-	if len(candidates) == 0 {
-		return true
-	}
+	candidates := taskCandidates(cfg, t, agentType, slot.Name, slot.Title)
+	model := effectiveTaskModel(cfg, t, t.ModelTier, agentType)
 	now := d.now()
 	d.probeMu.Lock()
 	defer d.probeMu.Unlock()
+	if isCooldownActive(d.runtimeUnavailable, scopeCooldownKey(slot.Name, agentType), now) {
+		return false
+	}
+	if len(candidates) == 0 {
+		return !isCooldownActive(d.authUnavailable, scopeCooldownKey(slot.Name, agentType), now)
+	}
 	for _, launcher := range candidates {
-		st, ok := d.probeCache[slot.Name+"\x00"+launcher]
-		if !ok || !now.Before(st.until) || st.reachable {
+		if d.candidateReadyLocked(slot.Name, launcher, model, now) {
 			return true
 		}
 	}
@@ -366,18 +490,56 @@ func (d *dispatcher) nodeCall(ctx context.Context, machine, method string, param
 }
 
 func (d *dispatcher) resolveHealthyLauncher(ctx context.Context, machineID string, candidates []string, allowProbe bool) (chosen string, allUnreachable bool, detail string) {
+	chosen, errClass, detail := d.resolveHealthyLauncherForModel(ctx, machineID, candidates, "", allowProbe)
+	return chosen, errClass != "", detail
+}
+
+func (d *dispatcher) resolveHealthyLauncherForModel(ctx context.Context, machineID string, candidates []string, model string, allowProbe bool) (chosen, errClass, detail string) {
 	if len(candidates) == 0 {
-		return "", false, ""
+		return "", "", ""
 	}
+	now := d.now()
 	var failures []string
+	anyReachable, sawModelMiss, sawAuthMiss := false, false, false
 	for _, launcher := range candidates {
-		st := d.launcherProbe(ctx, machineID, launcher, allowProbe)
-		if st.reachable {
-			return launcher, false, ""
+		d.probeMu.Lock()
+		authBlocked := isCooldownActive(d.authUnavailable, scopeCooldownKey(machineID, launcher), now)
+		modelBlocked := model != "" && isCooldownActive(d.modelUnavailable, modelCooldownKey(machineID, launcher, model), now)
+		d.probeMu.Unlock()
+		if authBlocked {
+			anyReachable = true
+			sawAuthMiss = true
+			failures = append(failures, launcher+": auth cooling")
+			continue
 		}
-		failures = append(failures, launcher+": "+st.err)
+		if modelBlocked {
+			anyReachable = true
+			sawModelMiss = true
+			failures = append(failures, launcher+": model "+model+" cooling")
+			continue
+		}
+		st := d.launcherProbe(ctx, machineID, launcher, allowProbe)
+		if !st.reachable {
+			failures = append(failures, launcher+": "+st.err)
+			continue
+		}
+		anyReachable = true
+		if model != "" && !st.supportsModel(model) {
+			sawModelMiss = true
+			failures = append(failures, launcher+": model "+model+" not supported")
+			continue
+		}
+		return launcher, "", ""
 	}
-	return "", true, strings.Join(failures, "；")
+	switch {
+	case anyReachable && sawModelMiss:
+		errClass = "model_unavailable"
+	case anyReachable && sawAuthMiss:
+		errClass = "machine_auth_error"
+	default:
+		errClass = "gateway_unreachable"
+	}
+	return "", errClass, strings.Join(failures, "；")
 }
 
 func isProbeTimeoutErr(err error) bool {
@@ -426,7 +588,15 @@ func (d *dispatcher) launcherProbe(ctx context.Context, machineID, launcher stri
 	if res.Reachable && res.Skipped {
 		return launcherProbeState{reachable: true}
 	}
-	st = launcherProbeState{reachable: res.Reachable, until: now.Add(launcherProbeTTL)}
+	st = launcherProbeState{reachable: res.Reachable, until: now.Add(launcherProbeTTL), modelsKnown: res.ModelsKnown}
+	if res.ModelsKnown {
+		st.models = make(map[string]struct{}, len(res.Models))
+		for _, m := range res.Models {
+			if m = strings.ToLower(strings.TrimSpace(m)); m != "" {
+				st.models[m] = struct{}{}
+			}
+		}
+	}
 	if !res.Reachable {
 		st.until = now.Add(breakerCooldown)
 		st.err = strings.TrimSpace(res.Endpoint + " " + res.Error)
@@ -445,19 +615,65 @@ func (d *dispatcher) invalidateProbe(machineID, launcher, detail string) {
 	d.probeMu.Unlock()
 }
 
-func (d *dispatcher) resolveTaskLauncher(ctx context.Context, cfg ExtConfig, t *Task, machineID, agentType string, probe bool) (string, bool, string) {
+func (d *dispatcher) resolveTaskLauncher(ctx context.Context, cfg ExtConfig, t *Task, machineID, agentType, tier string, probe bool) (string, string, string) {
+	now := d.now()
+	d.probeMu.Lock()
+	rtBlocked := isCooldownActive(d.runtimeUnavailable, scopeCooldownKey(machineID, agentType), now)
+	d.probeMu.Unlock()
+	if rtBlocked {
+		return "", "machine_runtime_error", agentType + " runtime cooling on " + machineID
+	}
 	keys := d.machineKeys(machineID)
-	candidates := launchersForSpec(t.Launcher, keys...)
-	if len(candidates) == 0 {
-		if agentType == AgentClaude {
-			candidates = cfg.launchersFor(keys...)
-		} else {
-			// 只指定引擎时，Hub 仍可能选用默认的 Claude 启动器。
-			candidates = []string{agentType}
+	candidates := taskCandidates(cfg, t, agentType, keys...)
+	model := effectiveTaskModel(cfg, t, tier, agentType)
+	allowProbe := probe && agentType != "agy" && (agentType == AgentClaude || strings.TrimSpace(t.Launcher) != "")
+	return d.resolveHealthyLauncherForModel(ctx, machineID, candidates, model, allowProbe)
+}
+
+func (d *dispatcher) hasAlternateRoute(t *Task, failedMachine, failedLauncher, agentType, model string) bool {
+	if d == nil {
+		return false
+	}
+	cfg := d.cfg()
+	now := d.now()
+	// 同机还有其他未冷却且支持该模型的备选 launcher 时，优先允许同机换路重跑。
+	if failedLauncher != "" {
+		keys := d.machineKeys(failedMachine)
+		candidates := taskCandidates(cfg, t, agentType, keys...)
+		d.probeMu.Lock()
+		rtBlocked := isCooldownActive(d.runtimeUnavailable, scopeCooldownKey(failedMachine, agentType), now)
+		sameMachineAlt := false
+		if !rtBlocked {
+			for _, c := range candidates {
+				if c != failedLauncher && d.candidateReadyLocked(failedMachine, c, model, now) {
+					sameMachineAlt = true
+					break
+				}
+			}
+		}
+		d.probeMu.Unlock()
+		if sameMachineAlt {
+			return true
 		}
 	}
-	allowProbe := probe && agentType != "agy" && (agentType == AgentClaude || strings.TrimSpace(t.Launcher) != "")
-	return d.resolveHealthyLauncher(ctx, machineID, candidates, allowProbe)
+	if d.q == nil {
+		return false
+	}
+	for _, m := range d.q.Machines() {
+		if m.Name == failedMachine || !m.Online || m.MaxSlots <= 0 || !m.matches(strings.TrimSpace(t.Machine)) {
+			continue
+		}
+		if len(cfg.Machines) > 0 && !slices.Contains(cfg.Machines, m.Name) {
+			continue
+		}
+		if machineExcludedByRepoError(t, m.Name) {
+			continue
+		}
+		if d.taskLauncherReady(t, m) {
+			return true
+		}
+	}
+	return false
 }
 
 func isMachineRepoError(msg string) bool {
@@ -475,9 +691,33 @@ func (d *dispatcher) prepare(ctx context.Context, t *Task, att Attempt) bool {
 	e := t.Exec
 	cfg := d.cfg()
 	agentType := effectiveAgentType(att.Harness, t.AgentType)
-	launcher, allUnreachable, detail := d.resolveTaskLauncher(ctx, cfg, t, e.MachineID, agentType, true)
-	if allUnreachable {
-		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "gateway_unreachable", message: "所有候选启动器网关不可达：" + detail})
+	tier := cmpOr(att.ModelTier, t.ModelTier)
+	model := effectiveTaskModel(cfg, t, tier, agentType)
+	launcher, routeErrClass, detail := d.resolveTaskLauncher(ctx, cfg, t, e.MachineID, agentType, tier, true)
+	if routeErrClass != "" {
+		hasAlt := d.hasAlternateRoute(t, e.MachineID, "", agentType, model)
+		errClass := routeErrClass
+		msg := "所有候选启动器网关不可达：" + detail
+		switch errClass {
+		case "model_unavailable":
+			if !hasAlt {
+				errClass = "config_error"
+				msg = "所有可用电脑和网关都不支持所选模型：" + detail
+			} else {
+				msg = "当前电脑的所有候选启动器均不支持所选模型，自动换机：" + detail
+			}
+		case "machine_auth_error":
+			if !hasAlt {
+				errClass = "auth_expired"
+			}
+			msg = "当前电脑的 Agent 登录失效：" + detail
+		case "machine_runtime_error":
+			if !hasAlt {
+				errClass = "config_error"
+			}
+			msg = "当前电脑的 Agent 运行环境不可用：" + detail
+		}
+		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: errClass, message: msg, hasAlternateRoute: hasAlt})
 		return true
 	}
 	readonly := t.PermissionProfile != PermissionDefault
@@ -534,10 +774,6 @@ func (d *dispatcher) prepare(ctx context.Context, t *Task, att Attempt) bool {
 	if !readonly {
 		mode = cfg.writeMode()
 	}
-	model := strings.TrimSpace(t.Model)
-	if model == "" && agentType == AgentClaude {
-		model = cfg.model(cmpOr(att.ModelTier, t.ModelTier))
-	}
 	cctx, cancel := context.WithTimeout(ctx, sessionStartTimeout(agentType))
 	sid, err := d.api.CreateSession(cctx, sessionRequest{
 		MachineID: e.MachineID, Cwd: ws.Path, AgentType: agentType, Launcher: launcher, Prompt: buildPrompt(t, ws, readonly, prev, resume != ""),
@@ -545,12 +781,8 @@ func (d *dispatcher) prepare(ctx context.Context, t *Task, att Attempt) bool {
 	})
 	cancel()
 	if err != nil {
-		if isHostHookFailure(err.Error()) {
-			e.Launcher = launcher
-			d.finishHostHookFailure(ctx, t, att, err.Error(), "")
-		} else {
-			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: "启动 Agent 会话失败：" + err.Error()})
-		}
+		e.Launcher, e.Model = launcher, model
+		d.finishStartError(ctx, t, att, agentType, launcher, model, err.Error(), "启动 Agent 会话失败：")
 		return true
 	}
 	if _, err := d.q.UpdateExec(t.ID, t.FenceToken, d.now(), func(e *Execution) {
@@ -644,6 +876,14 @@ func errorClassInWords(class string) string {
 		return "the model service's rate or usage limit was reached"
 	case "gateway_unreachable", "gateway_error":
 		return "the inference gateway was unavailable"
+	case "model_unavailable":
+		return "the configured model was unavailable on that machine/launcher"
+	case "machine_auth_error":
+		return "the agent was not signed in on that machine"
+	case "machine_runtime_error":
+		return "the agent runtime was unavailable on that machine"
+	case "machine_repo_error":
+		return "the repository or base ref was unavailable on that machine"
 	case "stream_interrupted":
 		return "the agent's response stream was interrupted"
 	case "lost":
@@ -1130,11 +1370,9 @@ func (d *dispatcher) watch(ctx context.Context, t *Task, att Attempt, refreshSlo
 	continuationWorking := resumed || (working && e.ContinueCount > 0 && e.ContinuedAt == nil)
 	switch {
 	case s.StartError != "":
-		if isHostHookFailure(s.StartError) {
-			d.finishHostHookFailure(ctx, t, att, s.StartError, "")
-		} else {
-			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: "Agent 会话没有启动：" + s.StartError})
-		}
+		agentType := effectiveAgentType(att.Harness, t.AgentType)
+		model := cmpOr(e.Model, effectiveTaskModel(d.cfg(), t, att.ModelTier, agentType))
+		d.finishStartError(ctx, t, att, agentType, e.Launcher, model, s.StartError, "Agent 会话没有启动：")
 		return true
 	case s.Starting:
 		if elapsed > startingTimeout {
@@ -1305,20 +1543,111 @@ func (d *dispatcher) finishHostHookFailure(ctx context.Context, t *Task, att Att
 	})
 }
 
+func isRuntimeMissingError(text string) bool {
+	s := strings.ToLower(text)
+	for _, w := range []string{
+		"executable file not found", "command not found", "binary not found",
+		"not installed", "unsupported agent", "unknown launcher", "no such launcher",
+	} {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *dispatcher) finishStartError(ctx context.Context, t *Task, att Attempt, agentType, launcher, model, errText, prefix string) {
+	if isHostHookFailure(errText) {
+		d.finishHostHookFailure(ctx, t, att, errText, "")
+		return
+	}
+	e := t.Exec
+	text := strings.TrimRight(strings.TrimSpace(errText), "。.")
+	if isRuntimeMissingError(errText) {
+		d.markRuntimeUnavailable(e.MachineID, agentType, breakerCooldown)
+		hasAlt := d.hasAlternateRoute(t, e.MachineID, "", agentType, model)
+		errClass := "config_error"
+		if hasAlt {
+			errClass = "machine_runtime_error"
+		}
+		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: errClass, message: prefix + errText, hasAlternateRoute: hasAlt})
+		return
+	}
+	class := turnErrorClass("", errText)
+	switch class {
+	case "config_error":
+		d.markModelUnavailable(e.MachineID, launcher, model, breakerCooldown)
+		hasAlt := d.hasAlternateRoute(t, e.MachineID, launcher, agentType, model)
+		errClass := "config_error"
+		msg := "模型不可用：" + text + "。到扩展设置里检查「模型」一栏后再重试。"
+		if hasAlt {
+			errClass = "model_unavailable"
+			msg = "模型在当前节点/网关不可用，自动切换备选网关或电脑重试：" + text
+		}
+		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: errClass, message: msg, hasAlternateRoute: hasAlt})
+	case "auth_expired":
+		d.markAuthUnavailable(e.MachineID, cmpOr(launcher, agentType), breakerCooldown)
+		hasAlt := d.hasAlternateRoute(t, e.MachineID, launcher, agentType, model)
+		errClass := "auth_expired"
+		msg := "Agent 的登录失效了：" + text + "。在那台电脑上重新登录后再重试。"
+		if hasAlt {
+			errClass = "machine_auth_error"
+			msg = "Agent 在当前电脑未登录，自动切换其他可用电脑重试：" + text
+		}
+		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: errClass, message: msg, hasAlternateRoute: hasAlt})
+	case "gateway_error":
+		d.invalidateProbe(e.MachineID, launcher, errText)
+		hasAlt := d.hasAlternateRoute(t, e.MachineID, launcher, agentType, model)
+		errClass := "gateway_error"
+		if hasAlt {
+			errClass = "gateway_unreachable"
+		}
+		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: errClass, message: prefix + errText, hasAlternateRoute: hasAlt})
+	case "rate_limited":
+		d.markModelUnavailable(e.MachineID, launcher, model, min(breakerCooldown, max(30*time.Second, extractRateLimitRetryAfter(d.now(), errText, ""))))
+		hasAlt := d.hasAlternateRoute(t, e.MachineID, launcher, agentType, model)
+		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "rate_limited", message: prefix + errText, hasAlternateRoute: hasAlt})
+	default:
+		lower := strings.ToLower(errText)
+		if strings.Contains(lower, "machine offline") || strings.Contains(lower, "node disconnected") || strings.Contains(lower, "not connected") {
+			d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "machine_offline", message: prefix + errText, hasAlternateRoute: d.hasAlternateRoute(t, e.MachineID, "", agentType, model)})
+			return
+		}
+		d.finish(ctx, t, att, outcome{state: StateFailed, errClass: "infra_error", message: prefix + errText})
+	}
+}
+
 func (d *dispatcher) handleTurnError(ctx context.Context, t *Task, att Attempt, s *watchedSession, now time.Time, remaining time.Duration) {
 	if isHostHookFailure(s.TurnError) {
 		d.finishHostHookFailure(ctx, t, att, s.TurnError, "")
 		return
 	}
 	e := t.Exec
+	agentType := effectiveAgentType(att.Harness, t.AgentType)
+	model := cmpOr(e.Model, effectiveTaskModel(d.cfg(), t, att.ModelTier, agentType))
 	class := turnErrorClass(s.TurnErrorKind, s.TurnError)
 	text := strings.TrimRight(strings.TrimSpace(s.TurnError), "。.")
 	msg := "Agent 这一轮出错：" + s.TurnError
+	hasAlt := false
 	switch class {
 	case "config_error":
-		msg = "模型不可用：" + text + "。到扩展设置里检查「模型」一栏后再重试。"
+		d.markModelUnavailable(e.MachineID, e.Launcher, model, breakerCooldown)
+		if d.hasAlternateRoute(t, e.MachineID, e.Launcher, agentType, model) {
+			class = "model_unavailable"
+			hasAlt = true
+			msg = "模型在当前节点/网关不可用，自动切换备选网关或电脑重试：" + text
+		} else {
+			msg = "模型不可用：" + text + "。到扩展设置里检查「模型」一栏后再重试。"
+		}
 	case "auth_expired":
-		msg = "Agent 的登录失效了：" + text + "。在那台电脑上重新登录后再重试。"
+		d.markAuthUnavailable(e.MachineID, cmpOr(e.Launcher, agentType), breakerCooldown)
+		if d.hasAlternateRoute(t, e.MachineID, e.Launcher, agentType, model) {
+			class = "machine_auth_error"
+			hasAlt = true
+			msg = "Agent 在当前电脑未登录，自动切换其他可用电脑重试：" + text
+		} else {
+			msg = "Agent 的登录失效了：" + text + "。在那台电脑上重新登录后再重试。"
+		}
 	}
 	connLevel := isConnLevelGatewayError(s.TurnError)
 	mayContinue := class == "stream_interrupted" ||
@@ -1347,7 +1676,13 @@ func (d *dispatcher) handleTurnError(ctx context.Context, t *Task, att Attempt, 
 	if class == "gateway_error" {
 		d.invalidateProbe(e.MachineID, e.Launcher, s.TurnError)
 	}
-	d.finish(ctx, t, att, outcome{state: StateFailed, errClass: class, message: msg, turnErrorResetsAt: s.TurnErrorResetsAt})
+	if class == "rate_limited" {
+		retryAfter := extractRateLimitRetryAfter(now, s.TurnError, s.TurnErrorResetsAt)
+		ttl := min(max(retryAfter, 30*time.Second), breakerCooldown)
+		d.markModelUnavailable(e.MachineID, e.Launcher, model, ttl)
+		hasAlt = d.hasAlternateRoute(t, e.MachineID, e.Launcher, agentType, model)
+	}
+	d.finish(ctx, t, att, outcome{state: StateFailed, errClass: class, message: msg, turnErrorResetsAt: s.TurnErrorResetsAt, hasAlternateRoute: hasAlt})
 }
 
 var closeoutTagPattern = regexp.MustCompile(`(?is)<closeout\b[^>]*>.*?</closeout>`)
@@ -1673,6 +2008,7 @@ type outcome struct {
 	artifacts []Artifact
 
 	turnErrorResetsAt string
+	hasAlternateRoute bool
 }
 
 func cmpOr(a, b string) string {
@@ -1741,7 +2077,7 @@ func (d *dispatcher) finish(ctx context.Context, t *Task, att Attempt, out outco
 		TaskID: t.ID, AttemptNo: att.AttemptNo, FenceToken: att.FenceToken, WorkerID: att.WorkerID,
 		Outcome: out.state, Verdict: out.verdict, ErrorClass: out.errClass, ExitCode: out.exitCode,
 		Message: out.message, Summary: out.summary, FullReply: out.fullReply, HeadSHA: out.headSHA, Dirty: out.dirty,
-		Artifacts: append(out.artifacts, arts...), Retryable: retryable, RetryAfter: retryAfter, Now: now,
+		Artifacts: append(out.artifacts, arts...), Retryable: retryable, RetryAfter: retryAfter, HasAlternateRoute: out.hasAlternateRoute, Now: now,
 		TodoDetachPending: todoDetachPending,
 	}
 	if e := t.Exec; e != nil {
