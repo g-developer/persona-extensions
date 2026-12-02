@@ -32,6 +32,9 @@
 //	                                       pre-compaction backup and Live Entries SHA-256 verification
 //	enkeep-memory rulebook-import -rulebook SLUG -input FILE [-dry | -apply] [-render-out PATH]
 //	                                       idempotently validate, preview, or import rules into a hub-managed rulebook
+//	enkeep-memory migrate-v06 -state DIR [-dry [-out-dir DIR] | -apply | -rollback] [-promote shadow|active]
+//	                                       idempotent v0.6 migration with a shadow promotion manifest, and the
+//	                                       lossless rollback to 0.5.4 semantics (migrate_v06.go)
 package main
 
 import (
@@ -66,10 +69,34 @@ func packagedManifest(raw []byte) []byte {
 	return data
 }
 
+// isServeArgs reports whether CLI arguments (os.Args[1:]) invoke daemon/serve or manifest mode
+// rather than an offline batch CLI subcommand.
+func isServeArgs(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	switch args[0] {
+	case "serve", "manifest":
+		return true
+	default:
+		return false
+	}
+}
+
+// memguardConfigForArgs selects the 320 MiB daemon guardrail for serve/manifest mode and the
+// min(1536 MiB, 50% hostRAM) / GOGC=100 tier for offline batch CLI subcommands (hardeval, migrate-*, replay, etc.).
+// ENKEEP_MEMORY_LIMIT_MIB continues to override both tiers inside memguard.Apply.
+func memguardConfigForArgs(args []string, logf func(format string, args ...any)) memguard.Config {
+	if isServeArgs(args) {
+		return memguard.Config{Logf: logf}
+	}
+	return memguard.OfflineConfig(logf)
+}
+
 func main() {
-	memguard.Apply(memguard.Config{
-		Logf: func(f string, args ...any) { log.Printf("enkeep-memory: "+f, args...) },
-	})
+	memguard.Apply(memguardConfigForArgs(os.Args[1:], func(f string, args ...any) {
+		log.Printf("enkeep-memory: "+f, args...)
+	}))
 	if len(os.Args) > 1 { // an offline command: the environment's ops terms (migrate-v04/v05 add the state's own file)
 		installOpsTerms("")
 	}
@@ -90,6 +117,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "rulebook-import" {
 		if err := rulebookImportCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory rulebook-import:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "portrait-refresh" {
+		if err := portraitRefreshCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory portrait-refresh:", err)
 			os.Exit(1)
 		}
 		return
@@ -179,6 +213,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "migrate-v05" {
 		if err := migrateV05Cmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory migrate-v05:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "migrate-v06" {
+		if err := migrateV06Cmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory migrate-v06:", err)
 			os.Exit(1)
 		}
 		return

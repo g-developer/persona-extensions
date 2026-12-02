@@ -27,6 +27,7 @@ type personPortraitsCacheKey struct {
 	contactsLen int
 	mergesLen   int
 	graphMerges int
+	graphNodes  int
 	k14On       bool
 	k15On       bool
 	today       string
@@ -42,11 +43,15 @@ type extrasCacheKey struct {
 	ovPatternsLen    int
 	led              *ledger.State
 	ledRulesLen      int
+	ledTombstonesLen int
 	ledUpdatedAt     string
 	pt               *portrait.Portrait
 	ptGeneratedAt    string
 	ptBasisHash      string
+	ptTombstonesLen  int
+	rbCacheVersion   uint64
 	includeAllLedger bool
+	promoteMode      string // I-3 standing_auto_promote: shadow and active compile different extras
 }
 
 type exitTraceCacheKey struct {
@@ -136,7 +141,8 @@ func exportPersonPortraitsFromState(st *store.State, today string, focusLimit in
 		QuoteOf:     st.QuoteOf,
 		Today:       today,
 	}
-	return exportPersonPortraitsWithIndex(people.NewCardIndex(in), focusLimit, lang, dualChannel)
+	items := exportPersonPortraitsWithIndex(people.NewCardIndex(in), focusLimit, lang, dualChannel)
+	return memsrc.AttachDerivedAliases(st, items)
 }
 
 func exportPersonPortraitsWithIndex(idx *people.CardIndex, focusLimit int, lang string, dualChannel bool) []entry.PersonPortraitExport {
@@ -167,8 +173,10 @@ func (a *app) personPortraitsKey(st *store.State, gen uint64) personPortraitsCac
 		dualChannel = a.c.Cfg.PeoplePortraitDualChannel
 	}
 	graphMerges := 0
+	graphNodes := 0
 	if st.Graph != nil {
 		graphMerges = len(st.Graph.Merges)
+		graphNodes = len(st.Graph.Nodes)
 	}
 	return personPortraitsCacheKey{
 		st:          st,
@@ -176,6 +184,7 @@ func (a *app) personPortraitsKey(st *store.State, gen uint64) personPortraitsCac
 		contactsLen: len(st.Contacts),
 		mergesLen:   len(st.PersonMerges),
 		graphMerges: graphMerges,
+		graphNodes:  graphNodes,
 		k14On:       entry.On(st.Switches, entry.K14People),
 		k15On:       entry.On(st.Switches, entry.K15Inferred),
 		today:       today,
@@ -212,6 +221,53 @@ func (a *app) cachedPersonPortraits(st *store.State, key personPortraitsCacheKey
 	return items
 }
 
+// rulebookCacheVersion reads the monotonic version of the in-memory Hub rulebook cache without
+// initializing any Hub client or performing network/disk I/O.
+func (a *app) rulebookCacheVersion() uint64 {
+	if a == nil {
+		return 0
+	}
+	a.rbMu.Lock()
+	svc := a.rb
+	a.rbMu.Unlock()
+	if svc == nil {
+		return 0
+	}
+	return svc.CacheVersion()
+}
+
+// cachedRulebookDedupRules projects active Hub managed rulebook entries purely from the existing
+// in-memory rulebook.Cache snapshot (zero local SSOT copy, zero Hub RPCs) for pre-compile standing dedup.
+func (a *app) cachedRulebookDedupRules() []memsrc.RulebookRule {
+	if a == nil {
+		return nil
+	}
+	a.rbMu.Lock()
+	svc := a.rb
+	a.rbMu.Unlock()
+	if svc == nil {
+		return nil
+	}
+	snaps, _ := svc.CachedActiveSnapshot()
+	if len(snaps) == 0 {
+		return nil
+	}
+	out := make([]memsrc.RulebookRule, 0, len(snaps))
+	for _, s := range snaps {
+		out = append(out, memsrc.RulebookRule{
+			ID:          s.ID,
+			Rulebook:    s.Rulebook,
+			Key:         s.Key,
+			Group:       s.Group,
+			Text:        s.Text,
+			CompactText: s.CompactText,
+			ExtID:       s.ExtID,
+			Tags:        s.Tags,
+		})
+	}
+	return out
+}
+
 func (a *app) buildExtrasKey(st *store.State, includeAllLedger bool) (extrasCacheKey, *overview.State, *ledger.State, *portrait.Portrait) {
 	a.memCacheMu.RLock()
 	gen := a.memCache.gen
@@ -228,17 +284,21 @@ func (a *app) buildExtrasKey(st *store.State, includeAllLedger bool) (extrasCach
 	}
 	led := a.ledgerSnapshot()
 	ledLen := 0
+	ledTombLen := 0
 	ledUpdated := ""
 	if led != nil {
 		ledLen = len(led.Rules)
+		ledTombLen = len(led.RejectedLineages)
 		ledUpdated = led.UpdatedAt
 	}
 	pt := a.portraitLoadedSnapshot()
 	ptGen := ""
 	ptBasis := ""
+	ptTombLen := 0
 	if pt != nil {
 		ptGen = pt.GeneratedAt
 		ptBasis = pt.BasisHash
+		ptTombLen = len(pt.RejectedLineages)
 	}
 	key := extrasCacheKey{
 		ppKey:            ppKey,
@@ -246,18 +306,22 @@ func (a *app) buildExtrasKey(st *store.State, includeAllLedger bool) (extrasCach
 		ovPatternsLen:    ovLen,
 		led:              led,
 		ledRulesLen:      ledLen,
+		ledTombstonesLen: ledTombLen,
 		ledUpdatedAt:     ledUpdated,
 		pt:               pt,
 		ptGeneratedAt:    ptGen,
 		ptBasisHash:      ptBasis,
+		ptTombstonesLen:  ptTombLen,
+		rbCacheVersion:   a.rulebookCacheVersion(),
 		includeAllLedger: includeAllLedger,
+		promoteMode:      a.standingPromoteMode(),
 	}
 	return key, ov, led, pt
 }
 
 // buildExtras assembles the overview L1 extras plus the v0.5 carrier Extra (ledger rules, 10-dim portrait,
-// and Focus people dual-channel exports), cached by immutable snapshot pointers so multi-page memory.entries
-// reads and UI subpages avoid redundant O(N) rebuilds.
+// and Focus people dual-channel exports) and v0.6 read-only Hub rulebook.Cache dedup & tombstone carrier Extras,
+// cached by immutable snapshot pointers so multi-page memory.entries reads and UI subpages avoid redundant O(N) rebuilds.
 func (a *app) buildExtras(st *store.State, includeAllLedger bool) []memsrc.Extra {
 	key, ov, led, pt := a.buildExtrasKey(st, includeAllLedger)
 
@@ -283,10 +347,11 @@ func (a *app) buildExtras(st *store.State, includeAllLedger bool) []memsrc.Extra
 	}
 	var carrier memsrc.Extra
 	if led != nil {
+		pol := a.ledgerPolicy()
 		if includeAllLedger {
-			carrier.LedgerItems = led.ExportAll()
+			carrier.LedgerItems = led.ExportAllWithPolicy(st, "", pol)
 		} else {
-			carrier.LedgerItems = led.ExportResident()
+			carrier.LedgerItems = led.ExportResidentWithPolicy(st, "", pol)
 		}
 	}
 	if pt != nil {
@@ -300,6 +365,12 @@ func (a *app) buildExtras(st *store.State, includeAllLedger bool) []memsrc.Extra
 	}
 	if len(carrier.LedgerItems) > 0 || carrier.Portrait != nil || len(carrier.PersonPortraits) > 0 {
 		extras = append(extras, carrier)
+	}
+	if rbRules := a.cachedRulebookDedupRules(); len(rbRules) > 0 {
+		extras = append(extras, memsrc.RulebookDedupExtras(rbRules)...)
+	}
+	if tombstones := a.sharedRejectedLineages(); len(tombstones) > 0 {
+		extras = append(extras, memsrc.LineageTombstoneExtras(tombstones)...)
 	}
 
 	a.memCacheMu.Lock()
