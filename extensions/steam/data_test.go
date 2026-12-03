@@ -166,6 +166,16 @@ func (f *fakeSteam) seed() {
 	})
 	f.reply(recentPath, 200, fmt.Sprintf(`{"response":{"total_count":2,"games":[{"appid":%d,"name":"Zeta Rally","playtime_2weeks":40,"playtime_forever":600},{"appid":%d,"name":"Synthetic Adventure","playtime_2weeks":90,"playtime_forever":200}]}}`, secondApp, firstApp))
 	f.reply(achievementsPath, 200, `{"playerstats":{"success":true,"gameName":"Synthetic Adventure","achievements":[{"achieved":1},{"achieved":0},{"achieved":1}]}}`)
+	f.reply(globalAchievementsPath, 200, `{"achievementpercentages":{"achievements":[]}}`)
+	f.reply(keyAchievementSchema, 200, `{"game":{"gameName":"Synthetic Adventure","availableGameStats":{"achievements":[]}}}`)
+	f.reply(gameAchievementsPath, 200, `{"response":{"achievements":[]}}`)
+	f.handle(newsForAppPath, func(w http.ResponseWriter, r *http.Request) {
+		app := r.URL.Query().Get("appid")
+		if app == "" {
+			app = appIDText(firstApp)
+		}
+		_, _ = fmt.Fprintf(w, `{"appnews":{"appid":%s,"newsitems":[]}}`, app)
+	})
 	f.reply(wishlistPath, 200, fmt.Sprintf(`{"response":{"items":[{"appid":%d,"priority":2},{"appid":%d,"priority":1},{"appid":%d,"priority":3}]}}`, secondApp, firstApp, thirdApp))
 	f.handle(storeBrowsePath, func(w http.ResponseWriter, r *http.Request) {
 		input := fixtureBrowseInput(f.t, r)
@@ -265,6 +275,9 @@ func (f *fakeSteam) seed() {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"total": len(matches), "items": matches})
 	})
+	for _, id := range []uint32{firstApp, secondApp, thirdApp} {
+		f.reply(appReviewsPath+appIDText(id), http.StatusOK, `{"success":1,"query_summary":{"review_score_desc":"Very Positive","total_positive":90,"total_negative":10,"total_reviews":100}}`)
+	}
 }
 
 func TestSteamReads(t *testing.T) {

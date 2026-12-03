@@ -100,7 +100,7 @@ func TestSetupOnboardingGuideBilingual(t *testing.T) {
 			home := viewAnswer(t, h, nav)
 			assertNoFields(t, home)
 			if len(home.Sections) != 3 {
-				t.Fatalf("unconfigured Store home has %d sections, want 3 (connect card + specials + top sellers)", len(home.Sections))
+				t.Fatalf("unconfigured Store home has %d sections, want 3 (connect card + store browse + sale calendar)", len(home.Sections))
 			}
 			if home.Search == nil || home.Search.Action.ID != "search" {
 				t.Fatalf("unconfigured Store home is missing in-page Store search: %+v", home.Search)
@@ -112,7 +112,10 @@ func TestSetupOnboardingGuideBilingual(t *testing.T) {
 				t.Fatal("unconfigured Store home is missing Open Settings, Setup steps, or Refresh button")
 			}
 			homeRaw, _ := json.Marshal(home)
-			contains(t, string(homeRaw), tc.settingsPath, "Synthetic Adventure", "Zeta Rally")
+			contains(t, string(homeRaw), tc.settingsPath, "Synthetic Adventure")
+			topSellers := act(t, h, nav, home, storeCategoryAction, map[string]string{storeCategoryField: storeCatTopSellers})
+			topRaw, _ := json.Marshal(topSellers)
+			contains(t, string(topRaw), "Zeta Rally")
 
 			// Open on-demand Setup Guide sub-view.
 			guide := act(t, h, nav, home, setupGuideAction, nil)
@@ -198,10 +201,13 @@ func TestPublicModeOverviewCardAndWishlistBilingual(t *testing.T) {
 			view := viewAnswer(t, h, nav)
 			assertNoFields(t, view)
 			if len(view.Sections) != 2 {
-				t.Fatalf("public mode overview has %d sections, want 2 (public card + wishlist)", len(view.Sections))
+				t.Fatalf("public mode overview has %d sections, want 2 (public card + deals spotlight)", len(view.Sections))
+			}
+			if view.Tabs == nil || len(view.Tabs.Items) != 4 {
+				t.Fatalf("public mode should have 4 native tabs, got %+v", view.Tabs)
 			}
 			if view.Sections[0].Items[0].Type != wire.ComponentHeader {
-				t.Fatalf("public mode top section should start with header, got %q", view.Sections[0].Items[0].Type)
+				t.Fatalf("public mode overview section should start with header, got %q", view.Sections[0].Items[0].Type)
 			}
 			if !hasLink(view, steamAPIKeyURL) || !hasLink(view, steamPrivacyURL) {
 				t.Fatal("public mode overview is missing API key or privacy official link")
@@ -212,12 +218,13 @@ func TestPublicModeOverviewCardAndWishlistBilingual(t *testing.T) {
 			raw, _ := json.Marshal(view)
 			contains(t, string(raw), tc.modeTitle, tc.settingsPath, tc.playtimeHint, "localhost", "Synthetic Adventure", "-40%")
 
-			// Wishlist remains interactive and opens target-price detail view.
-			wishRow := view.Sections[1].Items[0]
-			if wishRow.Thumbnail == nil || wishRow.Action == nil {
+			// Wishlist remains interactive (both from spotlight and full Wishlist tab) and opens target-price detail view.
+			wishTab := act(t, h, nav, view, tabAction, map[string]string{tabField: tabWishlist})
+			wishRows := componentRows(wishTab.Sections[len(wishTab.Sections)-1])
+			if len(wishRows) == 0 || wishRows[0].Thumbnail == nil || wishRows[0].Action == nil {
 				t.Fatal("public mode wishlist row is missing thumbnail or tap action")
 			}
-			detail := act(t, h, nav, view, wishRow.Action.ID, nil)
+			detail := act(t, h, nav, wishTab, wishRows[0].Action.ID, nil)
 			detailRaw, _ := json.Marshal(detail)
 			contains(t, string(detailRaw), "Synthetic Adventure", wishlistTargetSaveAction)
 

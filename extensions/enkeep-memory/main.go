@@ -35,6 +35,9 @@
 //	enkeep-memory migrate-v06 -state DIR [-dry [-out-dir DIR] | -apply | -rollback] [-promote shadow|active]
 //	                                       idempotent v0.6 migration with a shadow promotion manifest, and the
 //	                                       lossless rollback to 0.5.4 semantics (migrate_v06.go)
+//	enkeep-memory migrate-v07 -state DIR [-dry | -apply] [-report FILE] [-resident-bytes 4096,16384]
+//	                                       deterministic v0.7 overview single-source migration with the shadow
+//	                                       standing diff and the invariant checks (migrate_v07.go)
 package main
 
 import (
@@ -114,6 +117,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "tier-cold" {
+		if err := tierColdCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory tier-cold:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "rulebook-import" {
 		if err := rulebookImportCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory rulebook-import:", err)
@@ -138,6 +148,20 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "hardeval" {
 		if err := hardevalCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory hardeval:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "memprof" {
+		if err := memprofCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory memprof:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "audit-secrets" {
+		if err := auditSecretsCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory audit-secrets:", err)
 			os.Exit(1)
 		}
 		return
@@ -220,6 +244,13 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "migrate-v06" {
 		if err := migrateV06Cmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory migrate-v06:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "migrate-v07" {
+		if err := migrateV07Cmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "enkeep-memory migrate-v07:", err)
 			os.Exit(1)
 		}
 		return

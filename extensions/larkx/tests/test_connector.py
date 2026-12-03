@@ -15,14 +15,19 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from larkx_persona import connector as connector_mod  # noqa: E402
+from larkx_persona import main as main_mod  # noqa: E402
 from larkx_persona.connector import (  # noqa: E402
     AGENT_PREFIX,
     AGENT_SUFFIX,
+    ARCHIVE_IDLE_SECONDS,
     DM_UNKNOWN,
     KEEP_DAYS,
+    PRUNE_SECONDS,
     Connector,
     _channel_routing,
     mention_request,
+    normalize_retention_days,
 )
 from larkx_persona.real import normalize  # noqa: E402
 from larkx_persona.store import Store  # noqa: E402
@@ -45,6 +50,9 @@ class Backend:
         self.send_error = None
         self.reactions = []
         self.react_error = None
+        self.owner_reacted = {}
+        self.reaction_lookups = []
+        self.reaction_error = None
         self.chats = {}
         self.members = {}
         self.chat_members_calls = []
@@ -97,6 +105,12 @@ class Backend:
 
     def unreact(self, msg_id, key):
         self.reactions.append(("-", msg_id, key))
+
+    def owner_reactions(self, msg_ids):
+        self.reaction_lookups.append(list(msg_ids))
+        if self.reaction_error:
+            raise self.reaction_error
+        return {i: list(self.owner_reacted.get(i, [])) for i in msg_ids}
 
     def send(self, chat, text, root, mentions=(), reply_in_thread=True):
         if self.send_error:
@@ -192,6 +206,134 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.backend.chat_info_calls, [])
         self.c.on_message(message("m2", "c1", 2, sender=ME, text="好"))
         self.assertEqual(self.thing("c1")["done"], "replied")
+
+    def test_my_reaction_on_the_last_message_is_reported_as_evidence(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复"))
+        self.backend.owner_reacted["m1"] = ["OK"]
+        thing = self.thing("c1")
+        self.assertNotIn("done", thing)
+        self.assertEqual(thing["owner_response"],
+                         {"kind": "reaction", "reaction": "OK", "on": "m1", "position": "reaction:m1:OK"})
+        self.assertEqual(self.backend.reaction_lookups, [["m1"]])
+
+    def test_reactions_are_cached_and_read_again_once_stale(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1))
+        self.thing("c1")
+        self.thing("c1")
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.backend.owner_reacted["m1"] = ["THUMBSUP"]
+        later = time.time() + 1000
+        with mock.patch("larkx_persona.connector.time.time", return_value=later):
+            thing = self.thing("c1")
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+        self.assertEqual(thing["owner_response"]["reaction"], "THUMBSUP")
+
+    def test_no_reaction_of_mine_means_no_evidence(self):
+        self.sign_in()
+        # Other people's and cancelled reactions never reach owner_reactions: the backend lists only the user's own.
+        self.c.on_message(message("m1", "c1", 1))
+        self.assertNotIn("owner_response", self.thing("c1"))
+
+    def test_a_reaction_on_an_answered_message_does_not_count(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, text="问题一"))
+        self.c.on_message(message("m2", "c1", 2, sender=ME, text="答一"))
+        self.c.on_message(message("m3", "c1", 3, text="问题二"))
+        self.backend.owner_reacted["m1"] = ["OK"]
+        thing = self.thing("c1")
+        self.assertNotIn("owner_response", thing)
+        self.assertEqual(self.backend.reaction_lookups, [["m3"]])
+
+    def test_a_new_message_after_my_reaction_moves_the_thread_on(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, text="看一下"))
+        self.backend.owner_reacted["m1"] = ["OK"]
+        self.assertEqual(self.thing("c1")["owner_response"]["on"], "m1")
+        self.c.on_message(message("m2", "c1", 2, text="还有这个"))
+        thing = self.thing("c1")
+        self.assertEqual(thing["last"], "2")
+        # The reaction is still the user's newest answer to the conversation, on an older unanswered message.
+        self.assertEqual(thing["owner_response"]["position"], "reaction:m1:OK")
+        self.backend.owner_reacted["m2"] = ["DONE"]
+        with mock.patch("larkx_persona.connector.time.time", return_value=time.time() + 1000):
+            self.assertEqual(self.thing("c1")["owner_response"]["on"], "m2")
+
+    def test_a_failed_reaction_read_changes_nothing(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1))
+        self.backend.reaction_error = RuntimeError("gateway")
+        thing = self.thing("c1")
+        self.assertNotIn("owner_response", thing)
+        self.assertNotIn("done", thing)
+        self.backend.reaction_error = None
+        self.backend.owner_reacted["m1"] = ["OK"]
+        self.assertEqual(self.thing("c1")["owner_response"]["on"], "m1")
+
+    def test_reaction_reads_are_bounded_per_poll(self):
+        self.sign_in()
+        for i in range(30):
+            chat = "c%d" % i
+            for j in range(3):
+                self.c.on_message(message("m%d_%d" % (i, j), chat, j + 1))
+        self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.assertEqual(len(self.backend.reaction_lookups[0]), 20)
+
+    def test_every_candidate_is_read_in_turn(self):
+        # More candidates than one request takes: each poll reads the longest unread, so none is starved by the
+        # ones that happen to come first, even as earlier reads go stale again.
+        self.sign_in()
+        for i in range(30):
+            chat = "c%d" % i
+            for j in range(3):
+                self.c.on_message(message("m%d_%d" % (i, j), chat, j + 1))
+        t = time.time()
+        for k in range(5):
+            with mock.patch("larkx_persona.connector.time.time", return_value=t + k * 200):
+                self.c.inbox_collect({})
+        read = set(i for ids in self.backend.reaction_lookups for i in ids)
+        self.assertEqual(len(read), 90)
+
+    def test_plain_group_topics_are_not_looked_up(self):
+        self.sign_in()
+        self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
+        self.c.on_message(message("m1", "g1", 1, kind="group", text="大家看下"))
+        self.c.on_message(message("m2", "g2", 1, kind="group", text="@你 看下", at_me=True))
+        self.c.inbox_collect({})
+        self.assertEqual([i for ids in self.backend.reaction_lookups for i in ids], ["m2"])
+
+    def test_old_messages_are_read_again_less_often(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, at=time.time() - 86400))
+        self.c.inbox_collect({})
+        with mock.patch("larkx_persona.connector.time.time", return_value=time.time() + 600):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        with mock.patch("larkx_persona.connector.time.time", return_value=time.time() + 2000):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+
+    def test_folded_group_noise_is_not_looked_up(self):
+        self.sign_in()
+        self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
+        self.c.on_message(message("m1", "g1", 1, kind="group"))
+        self.thing("g1")
+        self.assertEqual(self.backend.reaction_lookups, [])
+
+    def test_my_reply_is_handed_over_with_its_words(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1, text="初稿什么时候好"))
+        self.c.on_message(message("m2", "c1", 2, sender=ME, text="明天发你", parent="m1"))
+        self.c.on_message(message("m3", "c1", 3, sender=ME, text="今天在改"))
+        thing = self.thing("c1")
+        self.assertEqual(thing["done"], "replied")
+        self.assertNotIn("last", thing)
+        reply = thing["owner_response"]
+        self.assertEqual((reply["kind"], reply["text"], reply["position"]), ("reply", "明天发你\n今天在改", "3"))
+        self.assertNotIn("on", reply)
+        self.assertEqual(self.backend.reaction_lookups, [])
 
     def test_a_group_message_is_folded_and_a_mention_is_not(self):
         self.sign_in()
@@ -348,11 +490,37 @@ class ConnectorTest(unittest.TestCase):
         self.sign_in()
         normalized = normalize({"msg_id": "q1", "chat_id": "g1", "chat_type": 2, "scope": "topic",
                                 "msg_type_name": "TEXT", "position": 1, "content": "Can you help?",
-                                "at_me": True}, lambda *_: "")
+                                "at_me": True, "create_time": time.time() - 60 + 1}, lambda *_: "")
         self.c.on_message(normalized)
         self.assertEqual(self.thing("g1:q1")["last"], "1")
         self.c.on_message(message("q2", "g1", 2, kind="group", root="q1"))
         self.assertEqual(self.thing("g1:q1")["last"], "2")
+
+    def test_topic_replies_with_a_shared_non_positive_position_update_the_item(self):
+        # Feishu gives every reply in a topic the same non-positive position; only main-chat messages count up.
+        self.sign_in()
+        base = time.time() - 600
+        self.c.on_message(message("m1", "g1", 10, kind="group", text="Main chat note", at=base))
+        self.c.on_message(message("t1", "g1", 11, kind="group", text="Topic question", at=base + 10))
+        self.c.on_message(message("r1", "g1", -3, kind="group", text="First reply", at=base + 20, root="t1"))
+        self.c.on_message(message("m2", "g1", 12, kind="group", text="Later main chat note", at=base + 30))
+        self.c.on_message(message("r2", "g1", -3, kind="group", text="Second reply", at=base + 40, root="t1", at_me=True))
+
+        topics = self.c.store.inbox_topics("g1", 0, 8)
+        self.assertEqual([m["id"] for m in topics["t1"]], ["t1", "r1", "r2"])
+        self.assertEqual([m["id"] for m in topics[""]], ["m1", "m2"])
+
+        thing = self.thing("g1:t1")
+        self.assertEqual(thing["last"], "r2")
+        self.assertEqual(thing["kind"], "mention")
+        self.assertEqual(thing["preview"], "Second reply")
+        self.assertEqual(self.thing("g1")["last"], "12")
+
+        self.c.on_message(message("r3", "g1", -3, kind="group", sender="u_b", text="Third reply", at=base + 50, root="t1"))
+        thing = self.thing("g1:t1")
+        self.assertEqual(thing["last"], "r3")
+        self.assertEqual(thing["preview"], "Third reply")
+        self.assertIn({"key": "sender", "value": "u_b", "name": thing["sender"]}, thing["tags"])
 
     def test_a_stale_mute_state_is_refreshed_and_a_failure_falls_back_to_unknown(self):
         self.sign_in()
@@ -808,6 +976,112 @@ class ConnectorTest(unittest.TestCase):
         # m1 is old and archived; m2 is recent; m3 is old but the hub has not confirmed it yet.
         self.assertEqual(kept, ["m2", "m3"])
 
+    def test_normalize_retention_days_bounds_and_invalid_values(self):
+        self.assertEqual(normalize_retention_days(1), 1)
+        self.assertEqual(normalize_retention_days(7), 7)
+        self.assertEqual(normalize_retention_days(30), 30)
+        self.assertEqual(normalize_retention_days(365), 365)
+        for bad in (None, 0, -5, 366, True, False, "7", 7.5):
+            self.assertEqual(normalize_retention_days(bad), KEEP_DAYS, repr(bad))
+
+    def test_initialize_hands_message_retention_days_to_connector(self):
+        def init_days(config):
+            with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(Connector, "start"):
+                plugin = main_mod.Plugin({"id": "larkx", "version": "0", "contributes": {}}, lambda *_: Backend())
+                plugin.initialize({"protocol": main_mod.PROTOCOL, "extension": {"data_dir": data_dir}, "config": config})
+                try:
+                    return plugin.connector.retention_days
+                finally:
+                    plugin.connector.close()
+
+        self.assertEqual(init_days({}), KEEP_DAYS)
+        self.assertEqual(init_days({"message_retention_days": 7}), 7)
+        self.assertEqual(init_days({"message_retention_days": 0}), KEEP_DAYS)
+        self.assertEqual(init_days({"message_retention_days": True}), KEEP_DAYS)
+
+    def test_old_messages_are_pruned_without_archive_and_wiped_from_disk(self):
+        self.sign_in()
+        self.c.retention_days = 7
+        sentinel = "EXPIRED_LOCAL_PLAINTEXT_SENTINEL_94817"
+        old = time.time() - 9 * 86400
+        recent = time.time() - 2 * 86400
+        self.c.on_message(message("m_old", "c1", 1, text=sentinel, at=old))
+        self.c.on_message(message("m_new", "c1", 2, text="keep me", at=recent))
+        db_path = os.path.join(self.dir.name, "x.db")
+        with open(db_path, "rb") as f:
+            self.assertIn(sentinel.encode(), f.read())
+
+        self.c._prune()
+        kept = [m["id"] for m in self.c.store.after(0, 10)]
+        self.assertEqual(kept, ["m_new"])
+        # PRAGMA secure_delete = ON + VACUUM removes deleted plaintext bytes from the SQLite file on disk.
+        with open(db_path, "rb") as f:
+            self.assertNotIn(sentinel.encode(), f.read())
+
+    def test_archive_idle_falls_back_to_age_pruning(self):
+        self.sign_in()
+        self.c.retention_days = 7
+        old = time.time() - 10 * 86400
+        self.c.on_message(message("m1", "c1", 1, at=old))
+        self.c.on_message(message("m2", "c1", 2))
+        first = self.c.archive_changes({"cursor": "", "limit": 20})
+        self.c.on_message(message("m3", "c2", 1, at=old))
+        self.c.archive_changes({"cursor": first["next"], "limit": 20})
+        # While archiving is active, unarchived m3 is kept even though it is older than 7 days.
+        self.assertEqual([m["id"] for m in self.c.store.after(0, 10)], ["m2", "m3"])
+
+        # Once archiving has been idle past ARCHIVE_IDLE_SECONDS, periodic pruning deletes m3 by age.
+        self.c._last_archive_at = time.time() - ARCHIVE_IDLE_SECONDS - 1
+        self.c._last_prune = time.time() - PRUNE_SECONDS - 1
+        self.c._prune()
+        self.assertEqual([m["id"] for m in self.c.store.after(0, 10)], ["m2"])
+
+    def test_persisted_archive_cursor_protects_unarchived_rows_across_restart(self):
+        self.sign_in()
+        old = time.time() - 10 * 86400
+        self.c.on_message(message("m1", "c1", 1, at=old))
+        self.c.on_message(message("m2", "c1", 2))
+        first = self.c.archive_changes({"cursor": "", "limit": 20})
+        self.c.on_message(message("m3", "c2", 1, at=old))
+        self.c.archive_changes({"cursor": first["next"], "limit": 20})
+        # Simulate a restart with a shorter retention window while archiving is still active.
+        restarted = Connector(self.backend, self.c.store, self.hub, retention_days=7)
+        restarted._prune()
+        self.assertEqual([m["id"] for m in restarted.store.after(0, 10)], ["m2", "m3"])
+
+    def test_announce_prunes_after_startup_grace_and_stops_on_close(self):
+        old = time.time() - 10 * 86400
+        c = Connector(Backend(), self.c.store, self.hub, retention_days=7)
+        c.on_message(message("m_old", "c1", 1, at=old))
+        c.on_message(message("m_new", "c1", 2))
+        c._dirty.clear()
+        with mock.patch.object(connector_mod, "ARCHIVE_IDLE_SECONDS", 0.05), \
+                mock.patch.object(connector_mod, "PRUNE_SECONDS", 0.05), \
+                mock.patch.object(connector_mod, "CHANGED_SECONDS", 0.01):
+            t = threading.Thread(target=c._announce, daemon=True)
+            t.start()
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if [m["id"] for m in c.store.after(0, 10)] == ["m_new"]:
+                    break
+                time.sleep(0.01)
+            self.assertEqual([m["id"] for m in c.store.after(0, 10)], ["m_new"])
+            with c._worker_lock:
+                c._closed = True
+                c._close_event.set()
+                c._dirty.set()
+            t.join(2.0)
+            self.assertFalse(t.is_alive())
+
+    def test_announce_respects_startup_grace_when_message_arrives_early(self):
+        old = time.time() - 10 * 86400
+        c = Connector(Backend(), self.c.store, self.hub, retention_days=7)
+        c._started_at = time.time()
+        c.on_message(message("m_old", "c1", 1, at=old))
+        c._prune()
+        # Still inside ARCHIVE_IDLE_SECONDS after startup with no archive cursor yet: do not prune early.
+        self.assertEqual([m["id"] for m in c.store.after(0, 10)], ["m_old"])
+
     def test_a_page_of_a_pruned_chat_comes_from_the_server(self):
         self.sign_in()
         self.c.store.touch_chat("c1", "dm", time.time())
@@ -934,6 +1208,22 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(json.loads(base64.b64decode(self.hub.saved)), {"cookies": {"session": "s"}})
         self.assertEqual(self.c.status({})["state"], "ok")
         self.assertFalse(any(f.endswith(".json") for f in os.listdir(self.dir.name)))
+
+    def test_status_is_starting_while_preparing_runtime(self):
+        st = self.c.status({})
+        self.assertEqual(st, {"state": "starting", "error": "正在准备运行环境，第一次要一两分钟。"})
+        self.assertEqual(
+            self.c.tools_call({"name": "larkx_status"}),
+            {"text": "飞书: 正在准备运行环境，第一次要一两分钟。"},
+        )
+
+    def test_status_is_error_when_runtime_boot_fails(self):
+        self.backend.prepare = lambda: (_ for _ in ()).throw(RuntimeError("pip failed"))
+        self.c._boot()
+        st = self.c.status({})
+        self.assertEqual(st["state"], "error")
+        self.assertIn("运行环境没装好", st["error"])
+        self.assertTrue(st["guide"])
 
     def test_the_qr_is_the_same_until_it_expires(self):
         self.c._ready.set()

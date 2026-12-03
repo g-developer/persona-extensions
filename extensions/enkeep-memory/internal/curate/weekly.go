@@ -88,10 +88,11 @@ func (w *weeklyRunner) currentStageProgress(fallback string) (stage, prog string
 	return stage, fmt.Sprintf("%d/%d", num, WeeklyTotalStages)
 }
 
-// commitLocked persists the current weekly state in strict atomic order (design §2.3.1):
-// 1) flush buffered model usage -> 2) FlushEvents -> 3) streaming atomic Save state.json ->
-// 4) atomic SaveWeeklyCheckpoint -> 5) optional stage-boundary Publish.
-// Caller MUST hold c.St.Lock().
+// commitLocked persists the current weekly state in strict atomic order (design §2.3.1 & v0.7 D8):
+// 1) drain LiveDelta (when publishing) -> 2) flush buffered model usage -> 3) FlushEvents ->
+// 4) streaming atomic Save state.json -> 5) atomic SaveWeeklyCheckpoint ->
+// 6) optional stage-boundary Publish -> 7) Truncate LiveDelta strictly after Publish.
+// Caller MUST hold c.runMu and c.St.Lock().
 func (w *weeklyRunner) commitLocked(publish bool) error {
 	w.usage.Flush(w.c.St)
 	w.cp.ModelCalls = w.totalModelCalls()
@@ -101,6 +102,14 @@ func (w *weeklyRunner) commitLocked(publish bool) error {
 	w.cp.UpdatedAt = now
 	if w.dry {
 		return nil
+	}
+	var drainSeq uint64
+	if publish {
+		var derr error
+		drainSeq, _, derr = w.c.drainLiveDeltaLocked()
+		if derr != nil {
+			return derr
+		}
 	}
 	if err := w.c.St.FlushEvents(); err != nil {
 		return err
@@ -114,6 +123,9 @@ func (w *weeklyRunner) commitLocked(publish bool) error {
 	}
 	if publish {
 		w.c.Publish()
+		if err := w.c.truncateLiveDeltaAfterPublish(drainSeq); err != nil {
+			return err
+		}
 	}
 	memguard.EnsureHeadroomThrottled()
 	return nil
@@ -245,6 +257,23 @@ func (c *Curator) RunWeekly(ctx context.Context, week string, dry bool) (*store.
 		p.StageTotal = WeeklyTotalStages
 	})
 	defer live.end()
+
+	// The weekly pass merges, lifts, settles and maps over every entry: the cold tier comes in for the whole pass, and
+	// the snapshot the post-weekly ledger map and portrait refresh read is taken with it. The release re-tiers.
+	c.St.Lock()
+	releaseCold, cerr := c.holdCold()
+	if cerr == nil && c.St.HasColdTier() {
+		c.Publish()
+	}
+	c.St.Unlock()
+	if cerr != nil {
+		return nil, cerr
+	}
+	defer func() {
+		c.St.Lock()
+		releaseCold()
+		c.St.Unlock()
+	}()
 
 	// Load existing same-week checkpoint or archive an expired cross-week checkpoint before starting fresh.
 	var cp *WeeklyCheckpoint
@@ -880,6 +909,20 @@ func (c *Curator) RunWeekly(ctx context.Context, week string, dry bool) (*store.
 
 	// Only delete weekly-checkpoint.json once BOTH S11 and S12 (including S12a/S12b/S12c) are complete.
 	if !dry && cp.HasCompleted(StageS11AutoApplyFinalize) && cp.HasCompleted(StageS12SynthPostWeekly) {
+		// The weekly compaction: history past its hot window (digests, rejections, decided proposals, old run
+		// reports, skipped digs, the Done ledger) moves to the archive, so state.json does not grow back.
+		// A state that was never compacted (small, or a test's) stays a single file: the archive starts with the
+		// first compact-state run, and from then on every weekly pass keeps it compact.
+		if c.St.Dir != "" && (c.St.HasDoneIndex() || c.St.HasItemsSidecar() || c.St.HasColdTier()) {
+			c.St.Lock()
+			if crep, cerr := c.St.CompactState(today, false); cerr != nil {
+				c.logf("weekly compaction: %v", cerr)
+			} else if crep != nil {
+				c.logf("weekly compaction as of %s: digests %d, rejections %d, proposals %d, digs %d, run reports %d archived",
+					today, crep.DigestsArchived, crep.RejectionsArchived, crep.ProposalsArchived, crep.DigsArchived, crep.RunReportsArchived)
+			}
+			c.St.Unlock()
+		}
 		if rerr := RemoveWeeklyCheckpoint(c.St.Dir); rerr != nil {
 			c.logf("remove weekly checkpoint: %v", rerr)
 		}
@@ -1274,8 +1317,14 @@ func (c *Curator) Revalidate(ctx context.Context) (replayed int, err error) {
 		return 0, err
 	}
 	defer releaseItems()
+	releaseCold, cerr := c.holdCold()
+	if cerr != nil {
+		return 0, cerr
+	}
+	defer releaseCold()
 	c.St.BeginEventBatch()
 	defer func() { _ = c.St.EndEventBatch() }()
+	pendingDrainSeq, _, _ := c.drainLiveDeltaLocked()
 	owner := c.ownerNames(ctx)
 	k := c.knownEntities(ctx)
 	run := &store.Run{ID: fmt.Sprintf("revalidate-%d", c.now().Unix()), Kind: "revalidate", Counts: map[string]int{}}
@@ -1300,5 +1349,5 @@ func (c *Curator) Revalidate(ctx context.Context) (replayed int, err error) {
 		d.Ruleset = schema.Ruleset
 		replayed++
 	}
-	return replayed, c.St.Save()
+	return replayed, c.DrainAndCommitLiveDeltaLocked(pendingDrainSeq)
 }

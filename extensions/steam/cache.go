@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 )
@@ -279,6 +280,13 @@ func (s *cacheSlot[T]) peek(scope string, maxAge time.Duration) *T {
 	return nil
 }
 
+func (s *cacheSlot[T]) snapshot() cacheRecord[T] {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	return s.record
+}
+
 // keyedCache bounds the in-memory slots independently of the shared disk LRU.
 // Active reads stay pinned so per-key refreshes cannot be duplicated by eviction.
 type keyedCache[T any] struct {
@@ -297,6 +305,16 @@ type keyedSlot[T any] struct {
 
 func newKeyedCache[T any](env cacheEnv, kind string) keyedCache[T] {
 	return keyedCache[T]{cacheEnv: env, kind: kind, slots: make(map[string]*list.Element)}
+}
+
+func (c *keyedCache[T]) peek(key string, maxAge time.Duration) *T {
+	c.mu.Lock()
+	element := c.slots[key]
+	c.mu.Unlock()
+	if element != nil {
+		return element.Value.(*keyedSlot[T]).slot.peek(key, maxAge)
+	}
+	return newSlot[T](c.cacheEnv, keyedCacheName(c.kind, key)).peek(key, maxAge)
 }
 
 func (c *keyedCache[T]) read(ctx context.Context, key string, ttl time.Duration, refresh bool,
@@ -331,5 +349,38 @@ func (c *keyedCache[T]) trim() {
 			c.lru.Remove(item)
 		}
 		item = next
+	}
+}
+
+// visitSnapshots reads existing records of this kind across cache keys. It
+// starts no refreshes and does not add slots or promote a disk scan in the LRU.
+func (c *keyedCache[T]) visitSnapshots(prefix string, visit func(string, cacheRecord[T])) {
+	now, epoch := c.now(), c.disk.generation()
+	use := func(record cacheRecord[T]) {
+		age := now.Sub(record.At)
+		if key, ok := strings.CutPrefix(record.Scope, prefix); ok && record.Data != nil && age >= 0 && age <= maxStaleAge {
+			visit(key, record)
+		}
+	}
+	c.mu.Lock()
+	slots := make(map[string]*cacheSlot[T], len(c.slots))
+	for key, item := range c.slots {
+		if strings.HasPrefix(key, prefix) {
+			slot := item.Value.(*keyedSlot[T]).slot
+			slots[slot.name] = slot
+		}
+	}
+	c.mu.Unlock()
+	for _, slot := range slots {
+		use(slot.snapshot())
+	}
+	for _, name := range c.disk.names(c.kind) {
+		if slots[name] != nil {
+			continue
+		}
+		var record cacheRecord[T]
+		if raw := c.disk.readFile(name, epoch, false); raw != nil && json.Unmarshal(raw, &record) == nil {
+			use(record)
+		}
 	}
 }

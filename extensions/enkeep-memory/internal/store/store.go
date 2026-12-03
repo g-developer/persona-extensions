@@ -387,6 +387,10 @@ type State struct {
 	// FastSeen: the correction fast path's place in today's assistant conversations (0.2.0-beta.52), by
 	// "<unit ref>@<day>": the last line it looked at. Older days are dropped; the daily pass reads every day whole.
 	FastSeen map[string]int `json:"fast_seen,omitempty"`
+	// FastCueTelemetry tracks per-day fast_cue_hits -> obs_kept counts for the 7-day rolling precision gate (v0.7 D12).
+	FastCueTelemetry map[string]*FastCueDayStats `json:"fast_cue_telemetry,omitempty"`
+	// AppliedLiveDelta records event_ids already drained from live-delta.jsonl into primary state for crash-replay idempotency (v0.7 D8).
+	AppliedLiveDelta map[string]string `json:"applied_live_delta,omitempty"`
 	// SessionHistory: the days whose agent sessions the hub's session history (nwverse/persona#11529) could not
 	// list in full, by day, as the day's last completed pass found it: an older hub without history, or a machine or
 	// source that did not answer or vouch for the whole window. A day listed in full has no entry.
@@ -428,15 +432,34 @@ type State struct {
 
 	// quotes resolves externalized entry.Evidence.QuoteRef on demand from quotes-v3.jsonl (never serialized).
 	quotes *QuoteSidecar
+	// coldTpl is the cold tier's share of the template-line count (TemplateQuotes); coldPageable the number of cold
+	// entries memory.entries would have listed (never serialized).
+	coldTpl      map[string][]string
+	coldPageable int
+}
+
+// IsQuoteRedacted reports whether quote reference ref is suppressed by a redaction tombstone.
+func (s *State) IsQuoteRedacted(ref string) bool {
+	if s == nil || s.quotes == nil || ref == "" {
+		return false
+	}
+	return s.quotes.IsRedacted(ref)
 }
 
 // QuoteOf transparently returns ev.Quote when inline, or loads it on demand from quotes-v3.jsonl via ev.QuoteRef.
-// Always returns "" when no quote exists or no sidecar is attached; safe for concurrent readers on published snapshots.
+// Always returns "" when no quote exists, when no sidecar is attached, or when the quote is suppressed by a
+// redaction tombstone (quote-redactions.jsonl); safe for concurrent readers on published snapshots.
 func (s *State) QuoteOf(ev entry.Evidence) string {
 	if ev.Quote != "" {
+		if s != nil && s.quotes != nil && s.quotes.IsRedacted(entry.QuoteRefFor(ev.Quote)) {
+			return ""
+		}
 		return ev.Quote
 	}
 	if ev.QuoteRef == "" || s == nil || s.quotes == nil {
+		return ""
+	}
+	if s.quotes.IsRedacted(ev.QuoteRef) {
 		return ""
 	}
 	q, ok, err := s.quotes.Lookup(ev.QuoteRef)
@@ -561,6 +584,40 @@ type Store struct {
 	itemsIdxMu   sync.RWMutex
 	itemsIdx     *fileOffsetIndex
 	quoteSidecar *QuoteSidecar
+
+	// Lock-free LiveDelta append log (v0.7 D8); guarded solely by liveDeltaMu for lazy init.
+	liveDeltaMu sync.Mutex
+	liveDelta   *LiveDeltaLog
+
+	// Cold tier (coldtier.go): the committed generation, whether it is loaded into S, the passes holding it, the
+	// sidecar keep hook, the last re-tiering error and report.
+	cold       *segColdStore
+	coldLoaded bool
+	coldRefs   int
+	coldKeep   ColdKeepFunc
+	coldErr    error
+	coldStart  bool
+	coldSaving bool
+	lastRetier *ColdRetierReport
+}
+
+// LiveDelta returns the store's LiveDeltaLog, lazily initializing (and repairing any torn tail of)
+// live-delta.jsonl on first use without requiring Store.Lock().
+func (s *Store) LiveDelta() *LiveDeltaLog {
+	if s == nil {
+		return nil
+	}
+	s.liveDeltaMu.Lock()
+	defer s.liveDeltaMu.Unlock()
+	if s.liveDelta == nil {
+		ld, _, err := OpenLiveDelta(s.Dir)
+		if err != nil {
+			// Fall back to an in-memory log if the directory is not writable so reads never panic.
+			ld, _, _ = OpenLiveDelta("")
+		}
+		s.liveDelta = ld
+	}
+	return s.liveDelta
 }
 
 const stateStreamBufSize = 256 * 1024
@@ -573,7 +630,7 @@ func cleanupOrphanTemps(dir string) {
 		filepath.Join(dir, "archive"),
 		filepath.Join(dir, "archive", "run-reports"),
 	}
-	patterns := []string{".tmp-*", ".state-tmp-*", ".events-tmp-*", ".checkpoint-tmp-*"}
+	patterns := []string{".tmp-*", ".state-tmp-*", ".events-tmp-*", ".checkpoint-tmp-*", ".live-delta-tmp-*"}
 	for _, d := range dirs {
 		for _, pat := range patterns {
 			matches, err := filepath.Glob(filepath.Join(d, pat))
@@ -605,8 +662,7 @@ func Open(dir string) (*Store, error) {
 	default:
 		st.S = &State{}
 		br := bufio.NewReaderSize(f, stateStreamBufSize)
-		dec := json.NewDecoder(br)
-		decErr := dec.Decode(st.S)
+		decErr := decodeStateStream(br, st.S)
 		closeErr := f.Close()
 		if decErr != nil {
 			return nil, decErr
@@ -619,7 +675,16 @@ func Open(dir string) (*Store, error) {
 	st.S.InternStrings()
 	st.quoteSidecar = NewQuoteSidecar(st.quotesSidecarPath())
 	st.S.quotes = st.quoteSidecar
+	if ld, _, lerr := OpenLiveDelta(dir); lerr == nil {
+		st.liveDelta = ld
+	}
 	_ = st.RecoverRotatingEvents()
+	if err := st.openColdTier(); err != nil {
+		return nil, err
+	}
+	if st.cold == nil {
+		st.coldLoaded = true // nothing cold: every entry is in state.json
+	}
 	return st, nil
 }
 
@@ -712,6 +777,8 @@ func (s *State) Clone(now time.Time) (*State, error) {
 	}
 	out.init(now)
 	out.quotes = s.quotes
+	out.coldTpl = s.coldTpl
+	out.coldPageable = s.coldPageable
 	return out, nil
 }
 
@@ -742,6 +809,19 @@ func (s *Store) LockWithin(d time.Duration) bool {
 func (s *Store) Save() error {
 	if s.Dir == "" {
 		return nil
+	}
+	if s.cold != nil && s.coldLoaded && s.coldRefs == 0 && !s.coldSaving {
+		// A write outside a pass (a user action, a LiveDelta drain) brought the cold tier in: the save re-tiers, so
+		// the tier leaves memory again and state.json stays the hot one. A pass holding the tier re-tiers on release.
+		s.coldSaving = true
+		err := s.retierLocked("")
+		s.coldSaving = false
+		if err != nil {
+			return err
+		}
+		if !s.coldLoaded {
+			return nil // re-tiered: the smaller state.json is saved
+		}
 	}
 	if err := s.FlushEvents(); err != nil {
 		return err
@@ -952,6 +1032,9 @@ func (s *Store) CompleteProposalWAL(id string) error {
 // PutRaw keeps a model's raw answer, for replay when the checks change.
 func (s *Store) PutRaw(key string, b []byte) (string, error) {
 	name := key + ".json"
+	if s.Dir == "" {
+		return name, nil
+	}
 	return name, writeAtomic(filepath.Join(s.Dir, "raw", name), b)
 }
 

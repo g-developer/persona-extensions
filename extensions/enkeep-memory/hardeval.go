@@ -97,7 +97,7 @@ type heQuestions struct {
 
 func hardevalCmd(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: hardeval build|run|collab-build|collab-run|collab-why|people-delivery|standing|l1-rebuild [flags]")
+		return errors.New("usage: hardeval build|run|collab-build|collab-run|collab-why|people-delivery|standing|l1-rebuild|delivery-replay|f1-audit|eval-report|car-preflight [flags]")
 	}
 	switch args[0] {
 	case "build":
@@ -116,6 +116,14 @@ func hardevalCmd(args []string) error {
 		return hardevalStanding(args[1:])
 	case "l1-rebuild":
 		return hardevalL1Rebuild(args[1:])
+	case "delivery-replay":
+		return hardevalDeliveryReplay(args[1:])
+	case "f1-audit":
+		return hardevalF1Audit(args[1:])
+	case "eval-report":
+		return hardevalEvalReport(args[1:])
+	case "car-preflight":
+		return collabCarPreflight(args[1:])
 	}
 	return fmt.Errorf("unknown hardeval step %q", args[0])
 }
@@ -367,11 +375,26 @@ type heFilter struct {
 	leak    map[string]bool
 	units   map[string]bool
 	project string
+	sliceBy string // "" or "first_seen" (default) | "ingested_at"
 }
 
 func (f heFilter) entryOut(st *store.State, e *entry.Entry, cutoff string) bool {
-	if f.leak[e.ID] || (cutoff != "" && e.First >= cutoff) {
+	return f.entryOutWithSlice(st, e, cutoff, f.sliceBy)
+}
+
+func (f heFilter) entryOutWithSlice(st *store.State, e *entry.Entry, cutoff, sliceBy string) bool {
+	if f.leak[e.ID] {
 		return true
+	}
+	if cutoff != "" {
+		if e.First >= cutoff {
+			return true
+		}
+		if isIngestedAtSlice(sliceBy) {
+			if d := heEntrySliceDay(e, sliceBy); d != "" && d >= cutoff {
+				return true
+			}
+		}
 	}
 	for _, u := range heUnits(e) {
 		if f.units[u] {
@@ -430,6 +453,8 @@ type heV05Options struct {
 	// PromoteMode is the standing_auto_promote policy ("shadow" | "active") the ledger export runs under, as the
 	// service's memory_source.go does; empty means shadow.
 	PromoteMode string
+	// SliceBy selects entry temporal slicing: "" / "first_seen" (default) or "ingested_at".
+	SliceBy string
 }
 
 func (o heV05Options) policy() ledger.Policy {
@@ -591,16 +616,22 @@ func hasUserSensitiveCategory(e *entry.Entry) bool {
 	return false
 }
 
-// sliceDayState builds a time-clean, leak-filtered store.State strictly before cutoff (when non-empty).
+// heTimeSlice is the time-clean copy (strictly before cutoff, when non-empty) both day slices filter: one copy per
+// cutoff day serves the resident's state and the people state alike. Their readers never change an entry, so an entry
+// the cutoff leaves as it is stays the source state's own (sliceStateBeforeShared).
+func heTimeSlice(st *store.State, f heFilter, cutoff string) *store.State {
+	if st == nil || cutoff == "" {
+		return st
+	}
+	return sliceStateBeforeShared(st, cutoff, f.sliceBy)
+}
+
+// sliceDayStateFrom builds a time-clean, leak-filtered store.State from base, the heTimeSlice of st at cutoff.
 // When dropSensitive is true, sensitive and restricted-space entries are excluded while preserving pure
 // anti-misread guardrails (GuardrailExempt && CanExemptGuardrail without ByUser sensitive tags).
-func sliceDayState(st *store.State, f heFilter, cutoff string, dropSensitive bool) *store.State {
-	if st == nil {
+func sliceDayStateFrom(st, base *store.State, f heFilter, cutoff string, dropSensitive bool) *store.State {
+	if st == nil || base == nil {
 		return &store.State{Entries: map[string]*entry.Entry{}}
-	}
-	base := st
-	if cutoff != "" {
-		base = sliceStateBefore(st, cutoff)
 	}
 	out := &store.State{
 		Version:      base.Version,
@@ -635,16 +666,13 @@ func sliceDayState(st *store.State, f heFilter, cutoff string, dropSensitive boo
 	return out
 }
 
-// slicePeopleStateBefore builds a time-clean, leak-filtered store.State for Focus people dual-channel exports,
-// keeping pre-cutoff People entries (including relationships-tagged PartUserEval/PartInferred/PartPortraitSummary)
-// while dropping non-relationships sensitive categories (finance/health/emotion/legal_id) and restricted spaces.
-func slicePeopleStateBefore(st *store.State, f heFilter, cutoff string) *store.State {
-	if st == nil {
+// slicePeopleStateFrom builds a time-clean, leak-filtered store.State for Focus people dual-channel exports from base,
+// the heTimeSlice of st at cutoff, keeping pre-cutoff People entries (including relationships-tagged
+// PartUserEval/PartInferred/PartPortraitSummary) while dropping non-relationships sensitive categories
+// (finance/health/emotion/legal_id) and restricted spaces.
+func slicePeopleStateFrom(st, base *store.State, f heFilter, cutoff string) *store.State {
+	if st == nil || base == nil {
 		return &store.State{Entries: map[string]*entry.Entry{}}
-	}
-	base := st
-	if cutoff != "" {
-		base = sliceStateBefore(st, cutoff)
 	}
 	out := &store.State{
 		Version:      base.Version,
@@ -1129,7 +1157,12 @@ func buildHeV05DayBundle(st *store.State, ov *overview.State, f heFilter, day st
 	if fullSt == nil {
 		fullSt = st
 	}
-	daySt := sliceDayState(fullSt, f, day, true)
+	if f.sliceBy == "" && v05.SliceBy != "" {
+		f.sliceBy = v05.SliceBy
+	}
+	// One time slice per day backs the day's state and the people state.
+	sliced := heTimeSlice(fullSt, f, day)
+	daySt := sliceDayStateFrom(fullSt, sliced, f, day, true)
 
 	var extras []memsrc.Extra
 	if ov != nil {
@@ -1186,7 +1219,7 @@ func buildHeV05DayBundle(st *store.State, ov *overview.State, f heFilter, day st
 	}
 
 	if v05.IncludePeoplePortraits {
-		peopleSt := slicePeopleStateBefore(fullSt, f, day)
+		peopleSt := slicePeopleStateFrom(fullSt, sliced, f, day)
 		pp := exportPersonPortraitsFromState(peopleSt, focusTodayFor(peopleSt, day), v05.focusLimit(), v05.lang(), true)
 		if len(pp) > 0 {
 			carrier.PersonPortraits = pp
@@ -1205,11 +1238,20 @@ func buildHeV05DayBundle(st *store.State, ov *overview.State, f heFilter, day st
 // compileV05ResidentLines compiles the real 0.5.1 four-section standing set via memsrc.HubPageWith (identical to
 // online memory_source.go), returning "- <text>" lines in exact Band 0 -> [界] -> [画] -> [硬]/[契] -> [原] order.
 func compileV05ResidentLines(daySt *store.State, extras []memsrc.Extra, budget int) []string {
+	return compileV05ResidentLinesWithE1Min(daySt, extras, budget, false)
+}
+
+// compileV05ResidentLinesWithE1Min is compileV05ResidentLines with an explicit E1-min switch (default false).
+func compileV05ResidentLinesWithE1Min(daySt *store.State, extras []memsrc.Extra, budget int, e1Min bool) []string {
 	res, _, err := memsrc.HubPageWith(daySt, nil, extras, memsrc.Params{
 		Contribution:  memorySourceID,
 		Limit:         memsrc.MaxLimit,
 		ResidentBytes: budget,
+		E1Min:         e1Min,
 	})
+	// The day's state is read once: the page-pool and standing caches would keep it (and its pool) alive into the
+	// next day's build.
+	memsrc.ClearPagePoolCache()
 	if err != nil {
 		return nil
 	}
@@ -1235,6 +1277,12 @@ func heMemories(st *store.State, ov *overview.State, cog []string, f heFilter, c
 // -include-people-portraits), mem["resident"] delegates to the real 0.5.1 four-section standing compiler
 // (memsrc.HubPageWith / CompileResident) with ResidentBytes=budget; otherwise it preserves legacy v0.4 behavior.
 func heMemoriesWithV05(st *store.State, ov *overview.State, cog []string, f heFilter, cutoff string, budget int, v05 heV05Options) map[string]string {
+	return heMemoriesV05(st, ov, cog, f, cutoff, budget, v05, false)
+}
+
+// heMemoriesV05 is heMemoriesWithV05; with skipV05Resident the v05 resident compile is left out (mem["resident"]
+// stays unset) for a caller that replaces it anyway (the v06 standing allocation), saving a day bundle per call.
+func heMemoriesV05(st *store.State, ov *overview.State, cog []string, f heFilter, cutoff string, budget int, v05 heV05Options, skipV05Resident bool) map[string]string {
 	mem := map[string]string{"none": ""}
 	tpl := entry.TemplateQuotesWith(st.Entries, st.QuoteOf)
 	// scatter: memory.entries' order up to beta.49.
@@ -1363,6 +1411,9 @@ func heMemoriesWithV05(st *store.State, ov *overview.State, cog []string, f heFi
 	}
 	mem["l0"] = join(memsrc.ResidentWithin(l0Cands, budget, most))
 	if v05.enabled() {
+		if skipV05Resident {
+			return mem
+		}
 		bundle := buildHeV05DayBundle(st, ov, f, cutoff, v05, false)
 		mem["resident"] = heFit(compileV05ResidentLines(bundle.daySt, bundle.extras, budget), memsrc.ClampResidentBytes(budget))
 		return mem

@@ -23,15 +23,32 @@ CONTEXT_LINES = 8
 # Refresh only stale group mute states, with a bounded number of upstream calls in one inbox poll.
 MUTE_REFRESH_SECONDS = 3600
 MUTE_REFRESH_MOST = 10
+# The user's own reactions on unanswered incoming messages: the newest few of a conversation are looked up, at most
+# this many per poll in one request, each again once its last read is this old. The hub decides what a reaction means.
+REACTION_CANDIDATES = 3
+REACTION_LOOKUP_MOST = 20
+REACTION_REFRESH_SECONDS = 120
+REACTION_OLD_SECONDS = 6 * 3600  # a message older than this is read again only every REACTION_OLD_REFRESH_SECONDS
+REACTION_OLD_REFRESH_SECONDS = 1800
+REACTION_KINDS = ("dm", "mention")  # conversations that can ask the user something; plain group topics never do
+# The user's own reply handed to the hub as evidence, cut to this many characters.
+OWNER_REPLY_MOST = 1000
 # An archive call reads this many messages at most, whatever the number of chats it asks for.
 ARCHIVE_ROWS = 500
 THREAD_MOST = 50
 THREAD_MEDIA_MOST = 4 << 20
 ARCHIVE_MEDIA_MOST = 20 << 20
-# Messages the archive has passed are kept this long, then deleted: the knowledge base has them, and a thread page reads
-# older ones from the server again. Looked at no more often than every PRUNE_SECONDS.
+# Local messages in larkx.db are kept for retention_days (default KEEP_DAYS, configurable via message_retention_days),
+# then deleted on a periodic loop every PRUNE_SECONDS. While knowledge-base archiving is active (archive.changes seen
+# within ARCHIVE_IDLE_SECONDS), only rows at or before the confirmed archive cursor are deleted; once archiving is off
+# or idle past ARCHIVE_IDLE_SECONDS, all messages older than retention_days are pruned regardless of cursor.
 KEEP_DAYS = 30
-PRUNE_SECONDS = 3600
+RETENTION_DAYS_LEAST = 1
+RETENTION_DAYS_MOST = 365
+PRUNE_SECONDS = 86400
+ARCHIVE_IDLE_SECONDS = 300
+META_ARCHIVE_SEQ = "archive_seq"
+META_ARCHIVE_AT = "archive_seen_at"
 # Catching up after a reconnect: the chats that moved last, and how far back in each.
 CATCH_UP_CHATS = 30
 CATCH_UP_MESSAGES = 50
@@ -145,12 +162,35 @@ def local_time(at):
     return datetime.fromtimestamp(at).strftime("%m-%d %H:%M")
 
 
+def normalize_retention_days(value):
+    """The local message retention window (message_retention_days) in days; invalid values keep KEEP_DAYS."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return KEEP_DAYS
+    if value < RETENTION_DAYS_LEAST or value > RETENTION_DAYS_MOST:
+        return KEEP_DAYS
+    return value
+
+
+def _parse_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def media_ref(msg_id, key):
     return "m:%s:%s" % (msg_id, key)
 
 
 class Connector:
-    def __init__(self, backend, store, hub, rules="", suffix="", prefix=""):
+    def __init__(self, backend, store, hub, rules="", suffix="", prefix="", retention_days=KEEP_DAYS):
         self.backend = backend
         # The user's own triage rules (setting triage_rules): handed over with every inbox item, the hub uses them
         # instead of its global ones. The hub reads at most 4000 characters.
@@ -158,6 +198,7 @@ class Connector:
         # The trigger prefix (setting agent_prefix). Blank or invalid values keep AGENT_PREFIX so ordinary messages
         # cannot accidentally trigger an agent reply.
         self.prefix = normalize_agent_prefix(prefix)
+        self.retention_days = normalize_retention_days(retention_days)
         self.inbox_triage_chats = frozenset()
         # The line every /agent answer ends with (setting agent_reply_suffix). Blank or too short keeps AGENT_SUFFIX: an
         # answer is always marked as written by AI. Stripped after the cut too, since a message is matched against it
@@ -207,7 +248,14 @@ class Connector:
         self._last_event = 0.0
         self._last_sync = 0.0
         self._last_prune = 0.0
+        self._started_at = 0.0
+        self._prune_lock = threading.Lock()
+        self._archived_seq = _parse_int(store.get_meta(META_ARCHIVE_SEQ))
+        self._last_archive_at = _parse_float(store.get_meta(META_ARCHIVE_AT))
+        self._meta_archive_seq = self._archived_seq
+        self._meta_archive_at = self._last_archive_at
         self._stop = threading.Event()
+        self._close_event = threading.Event()
         self._catch_stop = threading.Event()
         self._catch_queue = queue.Queue()
         self._catch_pending = False
@@ -318,6 +366,8 @@ class Connector:
         with self._worker_lock:
             self._closed = True
             self._stop.set()
+            self._close_event.set()
+            self._dirty.set()
             self._catch_stop.set()
             self._catch_queue.put(None)
         if self._catch_thread is not None:
@@ -778,17 +828,49 @@ class Connector:
         if name or chat["kind"] != "dm":
             self.store.name_chat(m["chat"], name or "飞书群")
 
+    def _next_prune_wait(self):
+        now = time.time()
+        with self._prune_lock:
+            if self._last_archive_at == 0 and self._started_at > 0:
+                grace_left = (self._started_at + ARCHIVE_IDLE_SECONDS) - now
+                if grace_left > 0:
+                    return min(grace_left, PRUNE_SECONDS)
+            if self._last_prune <= 0:
+                if self._last_archive_at > 0:
+                    idle_left = (self._last_archive_at + ARCHIVE_IDLE_SECONDS) - now
+                    if idle_left > 0:
+                        return min(idle_left, PRUNE_SECONDS)
+                return 0.0
+            return max(0.0, (self._last_prune + PRUNE_SECONDS) - now)
+
     def _announce(self):
-        """Tells the hub something moved, at most every CHANGED_SECONDS."""
-        while True:
-            self._dirty.wait()
-            self._dirty.clear()
-            for scope in ("inbox", "chats"):
-                try:
-                    self.hub.emit("connector.changed", {"contribution": ID, "scope": scope})
-                except Exception:
+        """Tells the hub something moved, at most every CHANGED_SECONDS, and prunes expired local messages."""
+        thread = threading.current_thread()
+        with self._worker_lock:
+            if self._closed:
+                return
+            self._workers.add(thread)
+        with self._prune_lock:
+            if not self._started_at:
+                self._started_at = time.time()
+        try:
+            while not self._closed:
+                notified = self._dirty.wait(self._next_prune_wait())
+                if self._closed:
                     return
-            time.sleep(CHANGED_SECONDS)
+                if notified:
+                    self._dirty.clear()
+                    for scope in ("inbox", "chats"):
+                        try:
+                            self.hub.emit("connector.changed", {"contribution": ID, "scope": scope})
+                        except Exception:
+                            return
+                    if self._close_event.wait(CHANGED_SECONDS):
+                        return
+                self._prune()
+        finally:
+            with self._worker_lock:
+                self._workers.discard(thread)
 
     def _log(self, line):
         self.hub.log(line)
@@ -802,7 +884,7 @@ class Connector:
                         "guide": ["hub 所在的机器要有 Python 3.9 以上，能运行 python3 -m pip，并能访问 PyPI（pypi.org、files.pythonhosted.org）"
                                   "和 GitHub（codeload.github.com）：第一次启动要从这几处下载 LarkAgentX 和它的依赖。"]}
             if not self._ready.is_set():
-                return {"state": "error", "error": "正在准备运行环境，第一次要一两分钟。"}
+                return {"state": "starting", "error": "正在准备运行环境，第一次要一两分钟。"}
             if self._unreachable:
                 return {"state": "error", "error": "连不上飞书，正在重试。"}
             if not self._signed_in:
@@ -1031,6 +1113,7 @@ class Connector:
 
     def inbox_collect(self, _):
         things, checked, now = [], 0, time.time()
+        asking = []  # (thing, unanswered incoming messages, newest first): a reaction of the user's may answer them
         since = now - INBOX_DAYS * 86400
         for chat in self.store.chats_since(since, INBOX_MOST):
             stale = now - (chat.get("checked_at") or 0) >= MUTE_REFRESH_SECONDS
@@ -1055,7 +1138,53 @@ class Connector:
                 thing = self._thing(chat, root, recent)
                 if thing:
                     things.append(thing)
+                    if not thing.get("done") and thing.get("tier") != "noise" and thing.get("kind") in REACTION_KINDS:
+                        asking.append((thing, _unanswered(recent)[:REACTION_CANDIDATES]))
+        self._attach_reactions(asking, now)
         return {"things": things}
+
+    def _attach_reactions(self, asking, now):
+        """Hands the user's own reaction on a conversation's unanswered messages to the hub as evidence (owner_response):
+        the newest such message's. Only direct chats and conversations that mention the user are asked about. Reads come
+        from the store, refreshed when stale (older messages less often), in one bounded request per poll that takes the
+        longest unread first; a failed request counts as no reaction this poll and is tried again on the next."""
+        ids = [m["id"] for _, msgs in asking for m in msgs]
+        if not ids:
+            return
+        known = self.store.owner_reactions(ids)
+        sent = {m["id"]: m.get("at") or 0 for _, msgs in asking for m in msgs}
+
+        def due(i):
+            every = REACTION_OLD_REFRESH_SECONDS if now - sent[i] >= REACTION_OLD_SECONDS else REACTION_REFRESH_SECONDS
+            return now - known.get(i, ([], 0))[1] >= every
+
+        stale = [i for i in ids if due(i)]
+        lookup = getattr(self.backend, "owner_reactions", None)
+        if stale and self._signed_in and lookup:
+            # The longest unread first (never read before anything), newer messages before older ones: a bounded
+            # request per poll then reaches every candidate in turn instead of the same first ones each time.
+            stale.sort(key=lambda i: (known.get(i, ([], 0))[1], -sent[i]))
+            stale = stale[:REACTION_LOOKUP_MOST]
+            try:
+                read = lookup(stale) or {}
+                for i in stale:
+                    types = [str(t) for t in read.get(i) or [] if t]
+                    self.store.set_owner_reactions(i, types, now)
+                    known[i] = (types, now)
+            except Exception as e:
+                self._log("reading your reactions failed: %s" % type(e).__name__)
+                for i in stale:
+                    known.pop(i, None)
+        else:
+            for i in stale:
+                known.pop(i, None)
+        for thing, msgs in asking:
+            for m in msgs:
+                types = known.get(m["id"], ([], 0))[0]
+                if types:
+                    thing["owner_response"] = {"kind": "reaction", "reaction": types[0], "on": m["id"],
+                                               "position": "reaction:%s:%s" % (m["id"], types[0])}
+                    break
 
     def _thing(self, chat, root, recent):
         if not recent:
@@ -1063,7 +1192,8 @@ class Connector:
         last = recent[-1]
         dm = chat["kind"] == "dm"
         thread = "%s:%s" % (chat["id"], root) if root else chat["id"]
-        last_id = str(last["position"] or last["id"])
+        # Only main-chat positions count up; topic replies share one non-positive position, so they use the message id.
+        last_id = str(last["position"] if last["position"] > 0 else last["id"])
         unanswered = []
         for m in reversed(recent):
             if m["mine"]:
@@ -1073,7 +1203,19 @@ class Connector:
         kind = "dm" if dm else ("mention" if mentioned else "group")
         if last["mine"]:
             # Keep last absent on settlement: the hub uses it to recognize a reply it sent for a suggestion.
-            return self._ruled({"thread": thread, "kind": kind, "done": "replied", "why": "你后来回复了"}, "fyi")
+            # owner_response hands the reply itself to the hub, which may judge whether it settles the request.
+            mine = []
+            for m in reversed(recent):
+                if not m["mine"]:
+                    break
+                mine.append(m)
+            mine.reverse()
+            reply = {"kind": "reply", "text": "\n".join(m["text"] for m in mine if m["text"])[:OWNER_REPLY_MOST],
+                     "at": rfc3339(last["at"]), "position": last_id}
+            if last.get("parent"):
+                reply["on"] = last["parent"]
+            return self._ruled({"thread": thread, "kind": kind, "done": "replied", "why": "你后来回复了",
+                                "owner_response": reply}, "fyi")
         opted_in = chat["id"] in self.inbox_triage_chats
         if kind == "group" and not opted_in and chat.get("mute") == "muted":
             return None
@@ -1233,20 +1375,44 @@ class Connector:
             self._last_sync = time.time()
         return {"batches": [self._batch(c, batches[c]) for c in order if batches[c]], "next": str(seq) if seq else "", "more": more}
 
-    def _prune(self, archived):
-        """Deletes messages older than KEEP_DAYS that the archive has passed (row archived and before): a cursor the
-        hub hands back is one whose rows it has kept."""
-        now = time.time()
-        if not archived or now - self._last_prune < PRUNE_SECONDS:
-            return
-        self._last_prune = now
-        try:
-            gone = self.store.prune(now - KEEP_DAYS * 86400, archived)
-        except Exception as e:
-            self._log("pruning old messages failed: %s" % type(e).__name__)
-            return
-        if gone:
-            self._log("pruned %d archived messages older than %d days" % (gone, KEEP_DAYS))
+    def _prune(self, archived=None):
+        """Deletes local messages older than retention_days. While knowledge-base archiving is active (archive.changes
+        seen within ARCHIVE_IDLE_SECONDS), only rows at or before the confirmed archive cursor are deleted so nothing
+        is dropped before the hub archives it. When archiving is off or idle past ARCHIVE_IDLE_SECONDS, all messages
+        older than retention_days are pruned regardless of cursor."""
+        with self._prune_lock:
+            now = time.time()
+            if archived is not None:
+                self._archived_seq = archived
+                self._last_archive_at = now
+                if archived != self._meta_archive_seq or now - self._meta_archive_at >= 60:
+                    try:
+                        self.store.set_meta(META_ARCHIVE_SEQ, archived)
+                        self.store.set_meta(META_ARCHIVE_AT, now)
+                        self._meta_archive_seq = archived
+                        self._meta_archive_at = now
+                    except Exception as e:
+                        self._log("saving archive cursor failed: %s" % type(e).__name__)
+            archive_active = self._last_archive_at > 0 and (now - self._last_archive_at) < ARCHIVE_IDLE_SECONDS
+            if archive_active:
+                if self._archived_seq <= 0:
+                    return
+                upto_seq = self._archived_seq
+            else:
+                if self._last_archive_at == 0 and self._started_at > 0 and (now - self._started_at) < ARCHIVE_IDLE_SECONDS:
+                    return
+                upto_seq = None
+            if now - self._last_prune < PRUNE_SECONDS:
+                return
+            self._last_prune = now
+            days = normalize_retention_days(self.retention_days)
+            try:
+                gone = self.store.prune(now - days * 86400, upto_seq)
+            except Exception as e:
+                self._log("pruning old messages failed: %s" % type(e).__name__)
+                return
+            if gone:
+                self._log("pruned %d local messages older than %d days" % (gone, days))
 
     def _batch(self, chat, rows):
         row = self.store.chat(chat) or {}
@@ -1328,6 +1494,17 @@ _UNKNOWN_SEND = "这条消息可能已经发出，没法确认，不要重发，
 UNKNOWN_SENDER = "飞书用户"
 # A direct chat whose other person is not known yet: only the user's own messages were seen in it.
 DM_UNKNOWN = "私聊（还不知道对方是谁）"
+
+
+def _unanswered(recent):
+    """The incoming messages after the user's own newest one, newest first (system lines are not anyone's)."""
+    out = []
+    for m in reversed(recent):
+        if m["mine"]:
+            break
+        if m.get("type") != "SYSTEM":
+            out.append(m)
+    return out
 
 
 def _title(chat):

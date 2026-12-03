@@ -5,20 +5,54 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 const (
-	storeSection           = "store"
-	setupGuideAction       = "setup-guide"
-	storeClearSearchAction = "store-clear-search"
+	storeSection              = "store"
+	setupGuideAction          = "setup-guide"
+	storeClearSearchAction    = "store-clear-search"
+	storeClearFiltersAction   = "store-clear-filters"
+	storeCategoryAction       = "store-category"
+	storeCategoryField        = "store_category"
+	storePlatformAction       = "store-platform"
+	storePlatformField        = "store_platform"
+	storeTagAction            = "store-tag"
+	storeTagField             = "store_tag"
+	storeRegionalPricesAction = "store-regional-prices"
+	storeAboutToggleAction    = "store-about-toggle"
+	openStorePagePrefix       = "open-store-page-"
+
+	storeCatSpecials    = "specials"
+	storeCatTopSellers  = "top_sellers"
+	storeCatComingSoon  = "coming_soon"
+	storeCatNewReleases = "new_releases"
+	storeCatFree        = "free"
+
+	storePlatformAll     = "all"
+	storePlatformWindows = "windows"
+	storePlatformMacOS   = "macos"
+	storePlatformLinux   = "linux"
+	storePlatformDeck    = "steam_deck"
+
+	storeTagAll       = "all"
+	storeTagCoop      = "1685"
+	storeTagRoguelike = "1716"
+	storeTagRPG       = "122"
+	storeTagIndie     = "492"
 
 	storeSearchAPIPath     = "/api/storesearch"
 	featuredCategoriesPath = "/api/featuredcategories"
@@ -29,10 +63,38 @@ const (
 	storeSearchCacheTTL   = 30 * time.Minute
 	publicStoreDetailTTL  = 24 * time.Hour
 
-	featuredCategoryLimit = 6
-	storeSearchLimit      = 12
-	knownStoreItemCap     = 256
+	featuredCategoryLimit  = 6
+	storeSearchLimit       = 12
+	knownStoreItemCap      = 256
+	storeAboutPreviewRunes = 1200
 )
+
+func validStoreCategory(v string) bool {
+	switch v {
+	case storeCatSpecials, storeCatTopSellers, storeCatComingSoon, storeCatNewReleases, storeCatFree:
+		return true
+	default:
+		return false
+	}
+}
+
+func validStorePlatform(v string) bool {
+	switch v {
+	case storePlatformAll, storePlatformWindows, storePlatformMacOS, storePlatformLinux, storePlatformDeck:
+		return true
+	default:
+		return false
+	}
+}
+
+func validStoreTag(v string) bool {
+	switch v {
+	case storeTagAll, storeTagCoop, storeTagRoguelike, storeTagRPG, storeTagIndie:
+		return true
+	default:
+		return false
+	}
+}
 
 type publicStoreItem struct {
 	AppID         uint32
@@ -44,9 +106,12 @@ type publicStoreItem struct {
 }
 
 type publicStoreHighlights struct {
-	Specials   []publicStoreItem
-	TopSellers []publicStoreItem
-	Artwork    map[uint32]appArtwork
+	Specials       []publicStoreItem
+	TopSellers     []publicStoreItem
+	ComingSoon     []publicStoreItem
+	NewReleases    []publicStoreItem
+	FreeHighlights []publicStoreItem
+	Artwork        map[uint32]appArtwork
 }
 
 type publicStoreSearchResult struct {
@@ -69,14 +134,17 @@ type publicStoreGameDetail struct {
 	Artwork          appArtwork
 }
 
-// publicStoreService handles zero-account, zero-key public Steam Store reads
-// for the unconfigured Steam page (store.steampowered.com only).
+// publicStoreService handles zero-account, zero-key public Steam Store reads.
 type publicStoreService struct {
 	client steamClient
 	cacheEnv
-	highlights keyedCache[publicStoreHighlights]
-	searches   keyedCache[publicStoreSearchResult]
-	details    keyedCache[publicStoreGameDetail]
+	highlights     keyedCache[publicStoreHighlights]
+	searches       keyedCache[publicStoreSearchResult]
+	details        keyedCache[publicStoreGameDetail]
+	richDetails    keyedCache[richStoreDetail]
+	reviews        keyedCache[storeReviewSummary]
+	regionalPrices keyedCache[storeRegionalPrice]
+	images         *imageProxy
 
 	mu         sync.Mutex
 	known      map[uint32]publicStoreItem
@@ -86,12 +154,15 @@ type publicStoreService struct {
 
 func newPublicStoreService(client *http.Client, env cacheEnv) *publicStoreService {
 	return &publicStoreService{
-		client:     steamClient{http: client},
-		cacheEnv:   env,
-		highlights: newKeyedCache[publicStoreHighlights](env, "store_highlights"),
-		searches:   newKeyedCache[publicStoreSearchResult](env, "store_search"),
-		details:    newKeyedCache[publicStoreGameDetail](env, "store_details"),
-		known:      make(map[uint32]publicStoreItem),
+		client:         steamClient{http: client},
+		cacheEnv:       env,
+		highlights:     newKeyedCache[publicStoreHighlights](env, "store_highlights"),
+		searches:       newKeyedCache[publicStoreSearchResult](env, "store_search"),
+		details:        newKeyedCache[publicStoreGameDetail](env, "store_details"),
+		richDetails:    newKeyedCache[richStoreDetail](env, "store_rich_details"),
+		reviews:        newKeyedCache[storeReviewSummary](env, "store_rich_reviews"),
+		regionalPrices: newKeyedCache[storeRegionalPrice](env, "store_regional_prices"),
+		known:          make(map[uint32]publicStoreItem),
 	}
 }
 
@@ -153,8 +224,11 @@ func (s *publicStoreService) fetchHighlights(ctx context.Context, country, langu
 		return s.loadFeaturedCategories(ctx, country, language)
 	})
 	if r.Data != nil {
+		s.rememberItems(r.Data.ComingSoon, epoch)
+		s.rememberItems(r.Data.NewReleases, epoch)
 		s.rememberItems(r.Data.Specials, epoch)
 		s.rememberItems(r.Data.TopSellers, epoch)
+		s.rememberItems(r.Data.FreeHighlights, epoch)
 	}
 	return r
 }
@@ -177,19 +251,22 @@ func (s *publicStoreService) loadFeaturedCategories(ctx context.Context, country
 		Items []featuredItemWire `json:"items"`
 	}
 	var reply struct {
-		Specials   *featuredBucketWire `json:"specials"`
-		TopSellers *featuredBucketWire `json:"top_sellers"`
+		Specials    *featuredBucketWire `json:"specials"`
+		TopSellers  *featuredBucketWire `json:"top_sellers"`
+		ComingSoon  *featuredBucketWire `json:"coming_soon"`
+		NewReleases *featuredBucketWire `json:"new_releases"`
 	}
 	params := url.Values{"cc": {country}, "l": {language}}
 	if issue := s.get(ctx, storeBase+featuredCategoriesPath, params, &reply); issue != "" {
 		return nil, issue
 	}
-	artwork := make(map[uint32]appArtwork)
-	parseBucket := func(bucket *featuredBucketWire) []publicStoreItem {
+	out := &publicStoreHighlights{Artwork: make(map[uint32]appArtwork)}
+	freeSeen := make(map[uint32]bool, featuredCategoryLimit)
+	parseBucket := func(bucket *featuredBucketWire, comingSoon, collectFree bool) []publicStoreItem {
 		if bucket == nil || len(bucket.Items) == 0 {
 			return nil
 		}
-		out := make([]publicStoreItem, 0, min(len(bucket.Items), featuredCategoryLimit))
+		items := make([]publicStoreItem, 0, min(len(bucket.Items), featuredCategoryLimit))
 		seen := make(map[uint32]bool, featuredCategoryLimit)
 		for _, raw := range bucket.Items {
 			// Steam type 0 denotes an App (1 = package, 2 = bundle).
@@ -212,7 +289,9 @@ func (s *publicStoreService) loadFeaturedCategories(ctx context.Context, country
 					discount = computeDiscountPercent(orig, *raw.FinalPrice)
 				}
 				if *raw.FinalPrice == 0 && orig == 0 && !raw.Discounted {
-					item.IsFree = true
+					// Coming Soon entries use a zero placeholder when no
+					// purchase option has been published.
+					item.IsFree = !comingSoon
 				} else {
 					item.Price = &storePrice{
 						Currency:        currency,
@@ -225,26 +304,36 @@ func (s *publicStoreService) loadFeaturedCategories(ctx context.Context, country
 					}
 				}
 			}
+			free := collectFree && len(out.FreeHighlights) < featuredCategoryLimit && !freeSeen[item.AppID] &&
+				(item.IsFree || item.Price != nil && item.Price.Final == 0 && item.Price.DiscountPercent == 100)
+			if len(items) == featuredCategoryLimit && !free {
+				continue
+			}
 			art := appArtwork{
 				HeaderPath:  extractStoreAssetPath(raw.HeaderImage),
 				CapsulePath: firstNonEmpty(extractStoreAssetPath(raw.SmallCapsuleImage), extractStoreAssetPath(raw.LargeCapsuleImage)),
 			}
 			if art.HeaderPath != "" || art.CapsulePath != "" {
 				item.Artwork = art
-				artwork[raw.ID] = mergeArtwork(artwork[raw.ID], art)
+				out.Artwork[raw.ID] = mergeArtwork(out.Artwork[raw.ID], art)
 			}
-			out = append(out, item)
-			if len(out) >= featuredCategoryLimit {
+			if len(items) < featuredCategoryLimit {
+				items = append(items, item)
+			}
+			if free {
+				out.FreeHighlights = append(out.FreeHighlights, item)
+				freeSeen[item.AppID] = true
+			}
+			if len(items) == featuredCategoryLimit && (!collectFree || len(out.FreeHighlights) == featuredCategoryLimit) {
 				break
 			}
 		}
-		return out
+		return items
 	}
-	out := &publicStoreHighlights{
-		Specials:   parseBucket(reply.Specials),
-		TopSellers: parseBucket(reply.TopSellers),
-		Artwork:    artwork,
-	}
+	out.Specials = parseBucket(reply.Specials, false, true)
+	out.TopSellers = parseBucket(reply.TopSellers, false, true)
+	out.ComingSoon = parseBucket(reply.ComingSoon, true, false)
+	out.NewReleases = parseBucket(reply.NewReleases, false, false)
 	return out, ""
 }
 
@@ -259,6 +348,118 @@ func (s *publicStoreService) fetchSearch(ctx context.Context, query, country, la
 		s.rememberItems(r.Data.Items, epoch)
 	}
 	return r
+}
+
+func (s *publicStoreService) fetchFilteredSearch(ctx context.Context, query, platform, tagID, country, language string, refresh bool) reading[publicStoreSearchResult] {
+	trimmed := strings.TrimSpace(query)
+	lang := storePageLanguage(language)
+	scope := country + "/filter/" + lang + "/" + platform + "/" + tagID + "/" + strings.ToLower(trimmed)
+	epoch := s.disk.generation()
+	r := s.searches.read(ctx, scope, storeSearchCacheTTL, refresh, func(ctx context.Context) (*publicStoreSearchResult, problem) {
+		return s.loadFilteredStoreSearch(ctx, trimmed, platform, tagID, country, lang)
+	})
+	if r.Data != nil {
+		s.rememberItems(r.Data.Items, epoch)
+	}
+	return r
+}
+
+func (s *publicStoreService) loadFilteredStoreSearch(ctx context.Context, query, platform, tagID, country, language string) (*publicStoreSearchResult, problem) {
+	params := url.Values{
+		"query":     {""},
+		"infinite":  {"1"},
+		"start":     {"0"},
+		"count":     {strconv.Itoa(storeSearchLimit)},
+		"category1": {"998"},
+		"cc":        {country},
+		"l":         {language},
+	}
+	if query != "" {
+		params.Set("term", query)
+	}
+	switch platform {
+	case storePlatformWindows:
+		params.Set("os", "win")
+	case storePlatformMacOS:
+		params.Set("os", "mac")
+	case storePlatformLinux:
+		params.Set("os", "linux")
+	case storePlatformDeck:
+		params.Set("deck_compatibility", "2,3")
+	}
+	if tagID != "" && tagID != storeTagAll {
+		params.Set("tags", tagID)
+	}
+	var reply struct {
+		Success int     `json:"success"`
+		Total   *int    `json:"total_count"`
+		HTML    *string `json:"results_html"`
+	}
+	if issue := s.get(ctx, storeBase+storeSearchPath, params, &reply); issue != "" {
+		return nil, issue
+	}
+	if reply.Success != 1 || reply.Total == nil || *reply.Total < 0 || reply.HTML == nil {
+		return nil, problemResponse
+	}
+	doc, err := html.Parse(strings.NewReader(*reply.HTML))
+	if err != nil {
+		return nil, problemResponse
+	}
+	currency := storeCurrency(country)
+	items := make([]publicStoreItem, 0, storeSearchLimit)
+	seen := make(map[uint32]bool, storeSearchLimit)
+	deckFilter := platform == storePlatformDeck
+	for node := range doc.Descendants() {
+		if node.DataAtom != atom.A || !hasStoreClass(node, "search_result_row") {
+			continue
+		}
+		id, err := strconv.ParseUint(storeAttr(node, "data-ds-appid"), 10, 32)
+		if err != nil || id == 0 || storeAttr(node, "data-ds-itemkey") != "App_"+appIDText(uint32(id)) {
+			continue
+		}
+		appID := uint32(id)
+		if seen[appID] {
+			continue
+		}
+		cand := parseSearchRow(node, appID, deckFilter)
+		if cand.Name == "" {
+			continue
+		}
+		if platform != storePlatformAll && !cand.supports([]string{platform}) {
+			continue
+		}
+		seen[appID] = true
+		item := publicStoreItem{AppID: appID, Name: cand.Name}
+		if cand.Price != nil {
+			if cand.Price.Final == 0 && cand.Price.DiscountPercent == 0 {
+				item.IsFree = true
+			} else {
+				formatted := cand.Price.FinalFormatted
+				if formatted == "" {
+					formatted = formatCurrencyAmount(currency, cand.Price.Final)
+				}
+				item.Price = &storePrice{
+					Currency:        currency,
+					Final:           cand.Price.Final,
+					FinalFormatted:  formatted,
+					DiscountPercent: clampDiscount(cand.Price.DiscountPercent),
+				}
+			}
+		}
+		items = append(items, item)
+		if len(items) >= storeSearchLimit {
+			break
+		}
+	}
+	total := *reply.Total
+	if total < len(items) {
+		total = len(items)
+	}
+	return &publicStoreSearchResult{
+		Query: query,
+		Total: total,
+		Items: items,
+	}, ""
 }
 
 func (s *publicStoreService) loadStoreSearch(ctx context.Context, query, country, language string) (*publicStoreSearchResult, problem) {
@@ -368,92 +569,16 @@ func (s *publicStoreService) fetchGameDetail(ctx context.Context, appID uint32, 
 }
 
 func (s *publicStoreService) loadAppDetail(ctx context.Context, appID uint32, country, language string) (*publicStoreGameDetail, problem) {
-	idText := appIDText(appID)
-	params := url.Values{
-		"appids":  {idText},
-		"cc":      {country},
-		"l":       {language},
-		"filters": {"basic,price_overview,release_date,platforms"},
-	}
-	var reply map[string]struct {
-		Success *bool           `json:"success"`
-		Data    json.RawMessage `json:"data"`
-	}
-	if issue := s.get(ctx, storeBase+appDetailsPath, params, &reply); issue != "" {
+	raw, issue := s.readAppDetails(ctx, appID, country, language, "basic,price_overview,release_date,platforms")
+	if issue != "" {
 		return nil, issue
 	}
-	entry, ok := reply[idText]
-	if !ok || entry.Success == nil {
+	var data storeBasicDetailsWire
+	if json.Unmarshal(raw, &data) != nil {
 		return nil, problemResponse
 	}
-	if !*entry.Success {
-		return nil, problemMissing
-	}
-	var data struct {
-		AppID            uint32 `json:"steam_appid"`
-		Name             string `json:"name"`
-		ShortDescription string `json:"short_description"`
-		HeaderImage      string `json:"header_image"`
-		IsFree           bool   `json:"is_free"`
-		ReleaseDate      *struct {
-			ComingSoon bool   `json:"coming_soon"`
-			Date       string `json:"date"`
-		} `json:"release_date"`
-		Platforms struct {
-			Windows bool `json:"windows"`
-			Mac     bool `json:"mac"`
-			Linux   bool `json:"linux"`
-		} `json:"platforms"`
-		PriceOverview *struct {
-			Currency        string  `json:"currency"`
-			Initial         *uint32 `json:"initial"`
-			Final           *uint32 `json:"final"`
-			DiscountPercent int     `json:"discount_percent"`
-			FinalFormatted  string  `json:"final_formatted"`
-		} `json:"price_overview"`
-	}
-	if json.Unmarshal(entry.Data, &data) != nil {
-		return nil, problemResponse
-	}
-	detail := &publicStoreGameDetail{
-		AppID:            appID,
-		Name:             s.client.text(data.Name),
-		ShortDescription: shortStoreDescription(data.ShortDescription),
-		IsFree:           data.IsFree,
-		Platforms:        storePlatforms(data.Platforms.Windows, data.Platforms.Mac, data.Platforms.Linux),
-	}
-	if data.ReleaseDate != nil {
-		detail.ComingSoon = data.ReleaseDate.ComingSoon
-		detail.ReleaseDate = cleanText(data.ReleaseDate.Date, 40)
-	}
-	if po := data.PriceOverview; po != nil && po.Final != nil {
-		currency := normalizeCurrency(po.Currency, country)
-		discount := clampDiscount(po.DiscountPercent)
-		var orig uint32
-		if po.Initial != nil {
-			orig = *po.Initial
-		}
-		if discount == 0 && orig > *po.Final && orig > 0 {
-			discount = computeDiscountPercent(orig, *po.Final)
-		}
-		formatted := s.client.text(po.FinalFormatted)
-		if formatted == "" {
-			formatted = formatCurrencyAmount(currency, *po.Final)
-		}
-		detail.Price = &storePrice{
-			Currency:        currency,
-			Final:           *po.Final,
-			FinalFormatted:  formatted,
-			DiscountPercent: discount,
-		}
-		if orig > *po.Final {
-			detail.OriginalUnits = orig
-		}
-	}
-	if header := extractStoreAssetPath(data.HeaderImage); header != "" {
-		detail.Artwork = appArtwork{HeaderPath: header}
-	}
-	return detail, ""
+	detail := s.basicStoreDetail(appID, country, data)
+	return &detail, ""
 }
 
 func extractStoreAssetPath(rawURL string) string {
@@ -465,12 +590,16 @@ func extractStoreAssetPath(rawURL string) string {
 	if err != nil || u.Scheme != "https" || u.User != nil {
 		return ""
 	}
+	return storeAssetPath(u.Path)
+}
+
+func storeAssetPath(path string) string {
 	const marker = "store_item_assets/steam/apps/"
-	idx := strings.Index(u.Path, marker)
+	idx := strings.Index(path, marker)
 	if idx < 0 {
 		return ""
 	}
-	candidate := u.Path[idx:]
+	candidate := path[idx:]
 	if !validStoreAssetPath(candidate) {
 		return ""
 	}
@@ -532,6 +661,12 @@ func (a *app) publicStorePage(ctx context.Context, d *steamData, t *text, st pag
 	if st.SetupGuide {
 		return setupGuideView(t, ext.EncodeState(st), true)
 	}
+	if st.Mahjong {
+		return a.mahjongPage(d, t, st, false)
+	}
+	if st.TopicAppID != 0 {
+		return a.topicDetailPage(d, t, st)
+	}
 	ctx = context.WithValue(ctx, viewReadKey{}, true)
 	if st.AppID != 0 && st.From == storeSection {
 		return a.publicStoreGameDetailView(ctx, d, t, st, refresh)
@@ -586,6 +721,109 @@ func compactConnectSection(t *text) wire.Section {
 	}
 }
 
+type storeOwnership struct {
+	owned    map[uint32]struct{}
+	wishlist map[uint32]struct{}
+}
+
+func (a *app) loadStoreContext(ctx context.Context, d *steamData, t *text, publicOnly bool) (country, targetScope string, targets map[uint32]WishlistTarget, own storeOwnership) {
+	if d.setup != "" {
+		country = d.publicStoreCountry()
+		targetScope = publicTargetScope
+		if d.stores.targets != nil {
+			targets, _ = d.stores.targets.List(publicTargetScope)
+		}
+		return country, targetScope, targets, own
+	}
+
+	p := d.account(ctx, profileTTL, false)
+	steamID, _ := d.wishlistID(p)
+	targetScope = publicTargetScope
+	if validSteamID(steamID) {
+		targetScope = steamID
+	}
+
+	var wishes reading[wishList]
+	var wishCountry string
+	var lib reading[gameList]
+	var reads sync.WaitGroup
+	reads.Go(func() {
+		wishes, wishCountry = d.wishlistWithCountry(ctx, p, t.storeLanguage, false)
+	})
+	if !publicOnly && d.hasKey() {
+		reads.Go(func() {
+			lib = d.ownedGames(ctx, p, false)
+		})
+	}
+	reads.Wait()
+
+	country = wishCountry
+	if !validCountryCode(country) {
+		country = d.storeCountry(ctx, steamID)
+	}
+	if !validCountryCode(country) {
+		country = d.publicStoreCountry()
+	}
+
+	if wishes.Data != nil && len(wishes.Data.Items) > 0 {
+		own.wishlist = make(map[uint32]struct{}, len(wishes.Data.Items))
+		for _, item := range wishes.Data.Items {
+			own.wishlist[item.AppID] = struct{}{}
+		}
+	}
+	if lib.Data != nil && len(lib.Data.Games) > 0 {
+		own.owned = make(map[uint32]struct{}, len(lib.Data.Games))
+		for _, g := range lib.Data.Games {
+			own.owned[g.AppID] = struct{}{}
+		}
+	}
+	if d.stores.targets != nil {
+		targets, _ = d.stores.targets.List(targetScope)
+	}
+	return country, targetScope, targets, own
+}
+
+func normalizedStoreCategory(v string) string {
+	if validStoreCategory(v) {
+		return v
+	}
+	return storeCatSpecials
+}
+
+func normalizedStorePlatform(v string) string {
+	if validStorePlatform(v) {
+		return v
+	}
+	return storePlatformAll
+}
+
+func normalizedStoreTag(v string) string {
+	if validStoreTag(v) {
+		return v
+	}
+	return storeTagAll
+}
+
+func (a *app) storeTabView(ctx context.Context, d *steamData, t *text, st pageState, refresh, publicOnly bool) *wire.View {
+	epoch := d.cache.disk.generation()
+	country, _, targets, own := a.loadStoreContext(ctx, d, t, publicOnly)
+	view := &wire.View{
+		Title: "Steam",
+		Tabs:  workspaceTabs(t, tabStore, publicOnly),
+		Search: &wire.Search{
+			Placeholder: t.storeUI.searchPlaceholder,
+			Value:       st.StoreQuery,
+			Action:      wire.Action{ID: "search"},
+		},
+		State: ext.EncodeState(st),
+	}
+
+	discoverySections, refreshAfter := a.buildStoreDiscoverySections(ctx, epoch, t, st, st.StoreQuery, country, targets, own, refresh, true)
+	view.Sections = discoverySections
+	view.RefreshAfter = refreshAfter
+	return view
+}
+
 func (a *app) publicStoreHomeView(ctx context.Context, d *steamData, t *text, st pageState, refresh bool) *wire.View {
 	epoch := d.cache.disk.generation()
 	country := d.publicStoreCountry()
@@ -603,22 +841,137 @@ func (a *app) publicStoreHomeView(ctx context.Context, d *steamData, t *text, st
 	if d.stores.targets != nil {
 		targets, _ = d.stores.targets.List(publicTargetScope)
 	}
+	var own storeOwnership
 
 	sections := []wire.Section{compactConnectSection(t)}
+	discoverySections, refreshAfter := a.buildStoreDiscoverySections(ctx, epoch, t, st, st.Query, country, targets, own, refresh, false)
+	view.Sections = append(sections, discoverySections...)
+	view.RefreshAfter = refreshAfter
+	return view
+}
 
-	if st.Query != "" {
+func storeCategorySegmented(t *text, active string) wire.Component {
+	s := t.storeUI
+	return wire.Component{
+		Type:   wire.ComponentSegmented,
+		Key:    "store-category",
+		Name:   storeCategoryField,
+		Value:  active,
+		Action: &wire.Action{ID: storeCategoryAction},
+		Choices: []wire.Choice{
+			{Value: storeCatSpecials, Title: s.catSpecials},
+			{Value: storeCatTopSellers, Title: s.catTopSellers},
+			{Value: storeCatComingSoon, Title: s.catComingSoon},
+			{Value: storeCatNewReleases, Title: s.catNewReleases},
+			{Value: storeCatFree, Title: s.catFree},
+		},
+	}
+}
+
+func storePlatformSegmented(t *text, active string) wire.Component {
+	s := t.storeUI
+	return wire.Component{
+		Type:   wire.ComponentSegmented,
+		Key:    "store-platform",
+		Name:   storePlatformField,
+		Value:  active,
+		Action: &wire.Action{ID: storePlatformAction},
+		Choices: []wire.Choice{
+			{Value: storePlatformAll, Title: s.platformAll},
+			{Value: storePlatformWindows, Title: "Windows"},
+			{Value: storePlatformMacOS, Title: "macOS"},
+			{Value: storePlatformLinux, Title: "Linux"},
+			{Value: storePlatformDeck, Title: s.platformDeck},
+		},
+	}
+}
+
+func storeTagSegmented(t *text, active string) wire.Component {
+	s := t.storeUI
+	return wire.Component{
+		Type:   wire.ComponentSegmented,
+		Key:    "store-tag",
+		Name:   storeTagField,
+		Value:  active,
+		Action: &wire.Action{ID: storeTagAction},
+		Choices: []wire.Choice{
+			{Value: storeTagAll, Title: s.tagAll},
+			{Value: storeTagCoop, Title: s.tagCoop},
+			{Value: storeTagRoguelike, Title: s.tagRoguelike},
+			{Value: storeTagRPG, Title: s.tagRPG},
+			{Value: storeTagIndie, Title: s.tagIndie},
+		},
+	}
+}
+
+func storePlatformLabel(t *text, platform string) string {
+	switch platform {
+	case storePlatformWindows:
+		return "Windows"
+	case storePlatformMacOS:
+		return "macOS"
+	case storePlatformLinux:
+		return "Linux"
+	case storePlatformDeck:
+		return t.storeUI.platformDeck
+	default:
+		return ""
+	}
+}
+
+func storeTagLabel(t *text, tagID string) string {
+	switch tagID {
+	case storeTagCoop:
+		return t.storeUI.tagCoop
+	case storeTagRoguelike:
+		return t.storeUI.tagRoguelike
+	case storeTagRPG:
+		return t.storeUI.tagRPG
+	case storeTagIndie:
+		return t.storeUI.tagIndie
+	default:
+		return ""
+	}
+}
+
+func (a *app) buildStoreDiscoverySections(
+	ctx context.Context,
+	epoch uint64,
+	t *text,
+	st pageState,
+	query, country string,
+	targets map[uint32]WishlistTarget,
+	own storeOwnership,
+	refresh, showRefreshLink bool,
+) ([]wire.Section, int) {
+	cat := normalizedStoreCategory(st.StoreCategory)
+	platform := normalizedStorePlatform(st.StorePlatform)
+	tagID := normalizedStoreTag(st.StoreTag)
+	hasFilter := platform != storePlatformAll || tagID != storeTagAll
+
+	if query != "" || hasFilter {
 		var searchRes reading[publicStoreSearchResult]
 		if a.publicStore != nil {
-			searchRes = a.publicStore.fetchSearch(ctx, st.Query, country, t.storeLanguage, refresh)
+			if hasFilter {
+				searchRes = a.publicStore.fetchFilteredSearch(ctx, query, platform, tagID, country, t.storeLanguage, refresh)
+			} else {
+				searchRes = a.publicStore.fetchSearch(ctx, query, country, t.storeLanguage, refresh)
+			}
 		} else {
 			searchRes = reading[publicStoreSearchResult]{Issue: problemNetwork}
 		}
 		if searchRes.Data != nil && a.images != nil {
-			a.images.recordArtworkAt(searchRes.Data.Artwork, epoch)
+			if len(searchRes.Data.Artwork) > 0 {
+				a.images.recordArtworkAt(searchRes.Data.Artwork, epoch)
+			} else if len(searchRes.Data.Items) > 0 {
+				ids := make([]uint32, 0, len(searchRes.Data.Items))
+				for _, item := range searchRes.Data.Items {
+					ids = append(ids, item.AppID)
+				}
+				a.images.prewarmArtwork(ids, epoch)
+			}
 		}
-		sections = append(sections, storeSearchSection(t, st.Query, searchRes, targets))
-		view.Sections = sections
-		return view
+		return []wire.Section{storeSearchSection(t, query, platform, tagID, searchRes, targets, own)}, 0
 	}
 
 	var highlights reading[publicStoreHighlights]
@@ -630,23 +983,50 @@ func (a *app) publicStoreHomeView(ctx context.Context, d *steamData, t *text, st
 	if highlights.Data != nil && a.images != nil {
 		a.images.recordArtworkAt(highlights.Data.Artwork, epoch)
 	}
-	if highlights.Data != nil && (len(highlights.Data.Specials) > 0 || len(highlights.Data.TopSellers) > 0) {
-		staleNote := t.message(highlights.Issue, highlights.Stale)
-		if len(highlights.Data.Specials) > 0 {
-			sec := storeItemsSection(t, t.storeUI.specialsSection, wire.NavIconTag, "green", "store-special", highlights.Data.Specials, targets)
-			if staleNote != "" && len(highlights.Data.TopSellers) == 0 {
-				sec.Footer = staleNote
-			}
-			sections = append(sections, sec)
+
+	var sections []wire.Section
+	refreshAfter := 0
+	hasAnyHighlights := highlights.Data != nil &&
+		(len(highlights.Data.Specials) > 0 ||
+			len(highlights.Data.TopSellers) > 0 ||
+			len(highlights.Data.ComingSoon) > 0 ||
+			len(highlights.Data.NewReleases) > 0 ||
+			len(highlights.Data.FreeHighlights) > 0)
+
+	if hasAnyHighlights {
+		title, icon, iconColor, keyPrefix, items := storeCategoryBucket(t, cat, highlights.Data)
+		sec := wire.Section{
+			Title:     title,
+			Icon:      icon,
+			IconColor: iconColor,
+			Footer:    t.message(highlights.Issue, highlights.Stale),
+			Items: []wire.Component{
+				storeCategorySegmented(t, cat),
+				storePlatformSegmented(t, platform),
+				storeTagSegmented(t, tagID),
+				{Type: wire.ComponentDivider, Key: "store-browse-divider"},
+			},
 		}
-		if len(highlights.Data.TopSellers) > 0 {
-			sec := storeItemsSection(t, t.storeUI.topSellersSection, wire.NavIconStar, "blue", "store-top", highlights.Data.TopSellers, targets)
-			if staleNote != "" {
-				sec.Footer = staleNote
-			}
-			sections = append(sections, sec)
+		if showRefreshLink {
+			sec.Link = &wire.SectionLink{Title: t.refresh, Action: wire.Action{ID: "refresh"}}
 		}
-		view.RefreshAfter = int(featuredHighlightsTTL.Seconds())
+		if len(items) == 0 {
+			sec.Items = append(sec.Items, wire.Component{
+				Type:      wire.ComponentEmpty,
+				Key:       "store-category-empty",
+				Title:     t.storeUI.categoryEmpty,
+				Icon:      wire.NavIconInfo,
+				IconColor: "gray",
+			})
+		} else {
+			comingSoon := cat == storeCatComingSoon
+			for _, item := range items {
+				target, hasTarget := targets[item.AppID]
+				sec.Items = append(sec.Items, publicStoreRow(t, keyPrefix, item, target, hasTarget, own, comingSoon))
+			}
+		}
+		sections = append(sections, sec)
+		refreshAfter = int(featuredHighlightsTTL.Seconds())
 	} else {
 		fallback := wire.Section{
 			Title:     t.storeUI.highlightsSection,
@@ -671,21 +1051,152 @@ func (a *app) publicStoreHomeView(ctx context.Context, d *steamData, t *text, st
 		}
 		sections = append(sections, fallback)
 	}
-	view.Sections = sections
-	return view
+
+	if cal := steamEventsCalendarSection(t, a.clock().UTC()); cal != nil {
+		sections = append(sections, *cal)
+	}
+	return sections, refreshAfter
 }
 
-func storeSearchSection(t *text, query string, res reading[publicStoreSearchResult], targets map[uint32]WishlistTarget) wire.Section {
-	title := fmt.Sprintf(t.storeUI.searchSectionQuery, truncateRunes(query, 40))
+func storeCategoryBucket(t *text, cat string, h *publicStoreHighlights) (title, icon, iconColor, keyPrefix string, items []publicStoreItem) {
+	switch cat {
+	case storeCatTopSellers:
+		return t.storeUI.topSellersSection, wire.NavIconStar, "blue", "store-top", h.TopSellers
+	case storeCatComingSoon:
+		return t.storeUI.comingSoonSection, wire.NavIconClock, "indigo", "store-soon", h.ComingSoon
+	case storeCatNewReleases:
+		return t.storeUI.newReleasesSection, wire.NavIconBolt, "amber", "store-new", h.NewReleases
+	case storeCatFree:
+		return t.storeUI.freeSection, wire.NavIconHeart, "green", "store-free", h.FreeHighlights
+	default:
+		return t.storeUI.specialsSection, wire.NavIconTag, "green", "store-special", h.Specials
+	}
+}
+
+func steamEventsCalendarSection(t *text, now time.Time) *wire.Section {
+	events := upcomingSteamEvents(now, 3)
+	if len(events) == 0 {
+		return nil
+	}
+	items := make([]wire.Component, 0, len(events))
+	for _, ev := range events {
+		icon := wire.NavIconTag
+		iconColor := "amber"
+		if ev.Kind == "next_fest" {
+			icon = wire.NavIconCalendar
+			iconColor = "indigo"
+		}
+		badge := &wire.Badge{Text: formatEventUpcomingBadge(t, ev.DaysUntilStart), Color: "blue"}
+		if ev.Status == "active" {
+			badge = &wire.Badge{Text: formatEventActiveBadge(t, ev.DaysRemaining), Tone: wire.TonePositive}
+		}
+		items = append(items, wire.Component{
+			Type:      wire.ComponentRow,
+			Key:       "store-event-" + ev.ID,
+			Title:     formatSteamEventTitle(t, ev.steamEvent),
+			Subtitle:  fmt.Sprintf("%s – %s (UTC)", ev.Start.UTC().Format(time.DateOnly), ev.End.UTC().Format(time.DateOnly)),
+			Icon:      icon,
+			IconColor: iconColor,
+			Badge:     badge,
+		})
+	}
+	return &wire.Section{
+		Title:     t.storeUI.eventsSection,
+		Icon:      wire.NavIconCalendar,
+		IconColor: "amber",
+		Footer:    t.storeUI.eventsFooter,
+		Items:     items,
+	}
+}
+
+func formatEventActiveBadge(t *text, days int) string {
+	if days <= 1 {
+		return t.storeUI.eventActiveOne
+	}
+	return fmt.Sprintf(t.storeUI.eventActiveMany, days)
+}
+
+func formatEventUpcomingBadge(t *text, days int) string {
+	if days <= 1 {
+		return t.storeUI.eventUpcomingOne
+	}
+	return fmt.Sprintf(t.storeUI.eventUpcomingMany, days)
+}
+
+func formatSteamEventTitle(t *text, ev steamEvent) string {
+	parts := strings.Split(ev.ID, "-")
+	year := ""
+	if len(parts) > 0 && len(parts[len(parts)-1]) == 4 {
+		year = parts[len(parts)-1]
+	}
+	if year == "" {
+		year = strconv.Itoa(ev.Start.UTC().Year())
+	}
+	switch {
+	case strings.HasPrefix(ev.ID, "spring-sale-"):
+		return fmt.Sprintf(t.storeUI.eventSpringSale, year)
+	case strings.HasPrefix(ev.ID, "summer-sale-"):
+		return fmt.Sprintf(t.storeUI.eventSummerSale, year)
+	case strings.HasPrefix(ev.ID, "autumn-sale-"):
+		return fmt.Sprintf(t.storeUI.eventAutumnSale, year)
+	case strings.HasPrefix(ev.ID, "winter-sale-"):
+		return fmt.Sprintf(t.storeUI.eventWinterSale, year)
+	case ev.Kind == "next_fest":
+		if t.storeLanguage == "schinese" {
+			return fmt.Sprintf(t.storeUI.eventNextFest, year, fmt.Sprintf("%d 月", int(ev.Start.UTC().Month())))
+		}
+		return fmt.Sprintf(t.storeUI.eventNextFest, ev.Start.UTC().Format("Jan"), year)
+	default:
+		return t.storeUI.eventFallbackSale
+	}
+}
+
+func storeSearchSection(t *text, query, platform, tagID string, res reading[publicStoreSearchResult], targets map[uint32]WishlistTarget, own storeOwnership) wire.Section {
+	hasFilter := platform != storePlatformAll || tagID != storeTagAll
+	var title string
+	if query != "" && !hasFilter {
+		title = fmt.Sprintf(t.storeUI.searchSectionQuery, truncateRunes(query, 40))
+	} else {
+		var parts []string
+		if query != "" {
+			parts = append(parts, truncateRunes(query, 32))
+		}
+		if label := storePlatformLabel(t, platform); label != "" {
+			parts = append(parts, label)
+		}
+		if label := storeTagLabel(t, tagID); label != "" {
+			parts = append(parts, label)
+		}
+		if len(parts) == 0 {
+			title = t.storeUI.searchSection
+		} else {
+			title = fmt.Sprintf(t.storeUI.filteredSectionTitle, strings.Join(parts, " · "))
+		}
+	}
+
+	clearLabel := t.storeUI.clearSearch
+	if hasFilter && query == "" {
+		clearLabel = t.storeUI.resetFilters
+	}
+	emptyLabel := t.storeUI.noSearchResults
+	if hasFilter {
+		emptyLabel = t.storeUI.noFilterResults
+	}
+
 	section := wire.Section{
 		Title:     title,
 		Icon:      wire.NavIconList,
 		IconColor: "blue",
 		Footer:    t.message(res.Issue, res.Stale),
+		Items: []wire.Component{
+			storePlatformSegmented(t, platform),
+			storeTagSegmented(t, tagID),
+			{Type: wire.ComponentDivider, Key: "store-search-divider"},
+		},
 	}
 	if res.Data == nil {
-		section.Items = []wire.Component{
-			{
+		section.Items = append(section.Items,
+			wire.Component{
 				Type:      wire.ComponentEmpty,
 				Key:       "store-search-error",
 				Title:     t.storeUI.searchUnavailable,
@@ -693,68 +1204,54 @@ func storeSearchSection(t *text, query string, res reading[publicStoreSearchResu
 				Icon:      wire.NavIconInfo,
 				IconColor: "gray",
 			},
-			{
+			wire.Component{
 				Type:   wire.ComponentButton,
 				Key:    "store-search-retry",
 				Title:  t.storeUI.retry,
 				Action: &wire.Action{ID: "refresh"},
 			},
-			{
+			wire.Component{
 				Type:   wire.ComponentButton,
 				Key:    "store-search-clear",
-				Title:  t.storeUI.clearSearch,
+				Title:  clearLabel,
 				Action: &wire.Action{ID: storeClearSearchAction},
 			},
-		}
+		)
 		section.Footer = ""
 		return section
 	}
 	if len(res.Data.Items) == 0 {
-		section.Items = []wire.Component{
-			{
+		section.Items = append(section.Items,
+			wire.Component{
 				Type:      wire.ComponentEmpty,
 				Key:       "store-search-empty",
-				Title:     t.storeUI.noSearchResults,
+				Title:     emptyLabel,
 				Icon:      wire.NavIconInfo,
 				IconColor: "gray",
 			},
-			{
+			wire.Component{
 				Type:   wire.ComponentButton,
 				Key:    "store-search-clear",
-				Title:  t.storeUI.clearSearch,
+				Title:  clearLabel,
 				Action: &wire.Action{ID: storeClearSearchAction},
 			},
-		}
+		)
 		return section
 	}
 	for _, item := range res.Data.Items {
 		target, hasTarget := targets[item.AppID]
-		section.Items = append(section.Items, publicStoreRow(t, "store-search", item, target, hasTarget))
+		section.Items = append(section.Items, publicStoreRow(t, "store-search", item, target, hasTarget, own, false))
 	}
 	section.Items = append(section.Items, wire.Component{
 		Type:   wire.ComponentButton,
 		Key:    "store-search-clear",
-		Title:  t.storeUI.clearSearch,
+		Title:  clearLabel,
 		Action: &wire.Action{ID: storeClearSearchAction},
 	})
 	return section
 }
 
-func storeItemsSection(t *text, title, icon, iconColor, keyPrefix string, items []publicStoreItem, targets map[uint32]WishlistTarget) wire.Section {
-	section := wire.Section{
-		Title:     title,
-		Icon:      icon,
-		IconColor: iconColor,
-		Items:     make([]wire.Component, 0, len(items)),
-	}
-	for _, item := range items {
-		target, hasTarget := targets[item.AppID]
-		section.Items = append(section.Items, publicStoreRow(t, keyPrefix, item, target, hasTarget))
-	}
-	return section
-}
-
-func publicStoreRow(t *text, keyPrefix string, item publicStoreItem, target WishlistTarget, hasTarget bool) wire.Component {
+func publicStoreRow(t *text, keyPrefix string, item publicStoreItem, target WishlistTarget, hasTarget bool, own storeOwnership, comingSoon bool) wire.Component {
 	id := appIDText(item.AppID)
 	row := wire.Component{
 		Type:      wire.ComponentRow,
@@ -778,11 +1275,15 @@ func publicStoreRow(t *text, keyPrefix string, item publicStoreItem, target Wish
 	case item.IsFree:
 		row.Value = t.freeToPlay
 		row.Badge = &wire.Badge{Text: t.freeBadge, Tone: wire.TonePositive}
+	case comingSoon:
+		row.Badge = &wire.Badge{Text: t.wishTarget.comingSoon, Color: "indigo"}
 	}
 
+	targetMet := false
 	if hasTarget {
 		targetHint := fmt.Sprintf(t.wishTarget.rowHint, formatCurrencyAmount(target.Currency, target.MaxUnits))
 		if wishlistTargetMet(item.Price, target, true) {
+			targetMet = true
 			row.Badge = &wire.Badge{Text: t.wishTarget.metBadge, Tone: wire.TonePositive}
 			if item.Price != nil && item.Price.DiscountPercent > 0 {
 				row.Subtitle = fmt.Sprintf(t.discount, item.Price.DiscountPercent) + " · " + targetHint
@@ -795,12 +1296,33 @@ func publicStoreRow(t *text, keyPrefix string, item publicStoreItem, target Wish
 			row.Subtitle += " · " + targetHint
 		}
 	}
+
+	if _, isOwned := own.owned[item.AppID]; isOwned {
+		if item.Price != nil && item.Price.DiscountPercent > 0 && row.Subtitle == "" {
+			row.Subtitle = fmt.Sprintf(t.discount, item.Price.DiscountPercent)
+		}
+		row.Badge = &wire.Badge{Text: t.storeUI.inLibraryBadge, Color: "blue"}
+	} else if _, isWish := own.wishlist[item.AppID]; isWish {
+		if targetMet {
+			row.Subtitle = t.storeUI.onWishlistBadge + " · " + row.Subtitle
+		} else {
+			if item.Price != nil && item.Price.DiscountPercent > 0 && row.Subtitle == "" {
+				row.Subtitle = fmt.Sprintf(t.discount, item.Price.DiscountPercent)
+			}
+			row.Badge = &wire.Badge{Text: t.storeUI.onWishlistBadge, Color: "indigo"}
+		}
+	}
 	return row
 }
 
 func (a *app) publicStoreGameDetailView(ctx context.Context, d *steamData, t *text, st pageState, refresh bool) *wire.View {
 	epoch := d.cache.disk.generation()
-	country := d.publicStoreCountry()
+	publicOnly := d.setup == "" && !d.hasKey()
+	country, targetScope, _, own := a.loadStoreContext(ctx, d, t, publicOnly)
+	if d.setup == "" && validSteamID(targetScope) {
+		st.TargetAccount = targetScope
+	}
+	id := appIDText(st.AppID)
 	view := &wire.View{Title: t.storeUI.detailTitle, State: ext.EncodeState(st)}
 	overview := wire.Section{
 		Title: t.wishTarget.marketOverview,
@@ -808,38 +1330,46 @@ func (a *app) publicStoreGameDetailView(ctx context.Context, d *steamData, t *te
 		Items: []wire.Component{button(t.back, "back")},
 	}
 
-	var detail *publicStoreGameDetail
+	var richDetail *richStoreDetail
 	var detailIssue problem
 	var detailStale bool
+	var reviews *storeReviewSummary
+	var reviewStale bool
 	if a.publicStore != nil {
-		res := a.publicStore.fetchGameDetail(ctx, st.AppID, country, t.storeLanguage, refresh)
-		detail, detailIssue, detailStale = res.Data, res.Issue, res.Stale
+		page := a.publicStore.fetchRichStorePage(ctx, st.AppID, country, t.storeLanguage, refresh)
+		richDetail, detailIssue, detailStale = page.Detail.Data, page.Detail.Issue, page.Detail.Stale
+		reviews, reviewStale = page.Reviews.Data, page.Reviews.Stale
 	} else {
 		detailIssue = problemNetwork
 	}
 
 	// Fall back gracefully to cached search/highlight metadata when appdetails is unavailable.
 	fallbackUsed := false
-	if detail == nil && a.publicStore != nil {
+	if richDetail == nil && a.publicStore != nil {
 		if known, ok := a.publicStore.lookupKnown(st.AppID); ok {
-			detail = &publicStoreGameDetail{
-				AppID:         known.AppID,
-				Name:          known.Name,
-				IsFree:        known.IsFree,
-				Price:         known.Price,
-				OriginalUnits: known.OriginalUnits,
-				Artwork:       known.Artwork,
+			richDetail = &richStoreDetail{
+				publicStoreGameDetail: publicStoreGameDetail{
+					AppID:         known.AppID,
+					Name:          known.Name,
+					IsFree:        known.IsFree,
+					Price:         known.Price,
+					OriginalUnits: known.OriginalUnits,
+					Artwork:       known.Artwork,
+				},
 			}
 			fallbackUsed = true
 		}
 	}
-	if detail == nil {
-		detail = &publicStoreGameDetail{AppID: st.AppID}
+	if richDetail == nil {
+		richDetail = &richStoreDetail{
+			publicStoreGameDetail: publicStoreGameDetail{AppID: st.AppID},
+		}
 		fallbackUsed = true
 	}
 
-	if a.images != nil && (detail.Artwork.HeaderPath != "" || detail.Artwork.CapsulePath != "") {
-		a.images.recordArtworkAt(map[uint32]appArtwork{st.AppID: detail.Artwork}, epoch)
+	detail := &richDetail.publicStoreGameDetail
+	if a.images != nil && richDetail.Artwork != (appArtwork{}) {
+		a.images.recordArtworkAt(map[uint32]appArtwork{st.AppID: richDetail.Artwork}, epoch)
 	}
 
 	view.Title = t.gameName(st.AppID, detail.Name)
@@ -847,13 +1377,16 @@ func (a *app) publicStoreGameDetailView(ctx context.Context, d *steamData, t *te
 		overview.Footer = joinText(t.storeUI.detailFallbackNote, t.message(detailIssue, detailStale))
 	} else {
 		overview.Footer = t.message(detailIssue, detailStale)
+		if overview.Footer == "" && reviewStale {
+			overview.Footer = t.stale
+		}
 	}
 
 	var target WishlistTarget
 	var hasTarget bool
 	var targetErr error
 	if d.stores.targets != nil {
-		target, hasTarget, targetErr = d.stores.targets.Get(publicTargetScope, st.AppID)
+		target, hasTarget, targetErr = d.stores.targets.Get(targetScope, st.AppID)
 	}
 	var savedPtr *WishlistTarget
 	if hasTarget {
@@ -864,17 +1397,39 @@ func (a *app) publicStoreGameDetailView(ctx context.Context, d *steamData, t *te
 
 	overview.Items = append(overview.Items, wire.Component{
 		Type:   wire.ComponentImage,
-		Key:    "store-hero-" + appIDText(st.AppID),
+		Key:    "store-hero-" + id,
 		Src:    &wire.ImageSource{Ref: appHeaderRef(st.AppID), Width: 460, Height: 215},
 		Alt:    truncateRunes(view.Title, 200),
 		Aspect: wire.ImageAspectAuto,
 		Fit:    wire.ImageFitFill,
 	})
 
+	if _, isOwned := own.owned[st.AppID]; isOwned {
+		overview.Items = append(overview.Items, wire.Component{
+			Type:      wire.ComponentRow,
+			Key:       "store-owned-" + id,
+			Title:     t.storeUI.inLibraryBadge,
+			Subtitle:  t.storeUI.ownershipOwnedNote,
+			Icon:      wire.NavIconCheck,
+			IconColor: "blue",
+			Badge:     &wire.Badge{Text: t.storeUI.inLibraryBadge, Color: "blue"},
+		})
+	} else if _, isWish := own.wishlist[st.AppID]; isWish {
+		overview.Items = append(overview.Items, wire.Component{
+			Type:      wire.ComponentRow,
+			Key:       "store-wishlisted-" + id,
+			Title:     t.storeUI.onWishlistBadge,
+			Subtitle:  t.storeUI.ownershipWishlistNote,
+			Icon:      wire.NavIconStar,
+			IconColor: "indigo",
+			Badge:     &wire.Badge{Text: t.storeUI.onWishlistBadge, Color: "indigo"},
+		})
+	}
+
 	if met {
 		overview.Items = append(overview.Items, wire.Component{
 			Type:      wire.ComponentRow,
-			Key:       "store-target-met-" + appIDText(st.AppID),
+			Key:       "store-target-met-" + id,
 			Title:     t.wishTarget.metBannerTitle,
 			Subtitle:  fmt.Sprintf(t.wishTarget.metBannerDetail, formatCurrencyAmount(target.Currency, target.MaxUnits)),
 			Icon:      wire.NavIconBell,
@@ -883,56 +1438,52 @@ func (a *app) publicStoreGameDetailView(ctx context.Context, d *steamData, t *te
 		})
 	}
 
-	priceStat := wire.Stat{Label: t.wishTarget.currentPrice}
-	switch {
-	case detail.Price != nil:
-		priceStat.Value = detail.Price.FinalFormatted
-		if priceStat.Value == "" {
-			priceStat.Value = formatCurrencyAmount(detail.Price.Currency, detail.Price.Final)
-		}
-		if detail.Price.DiscountPercent > 0 {
-			priceStat.Tone = wire.TonePositive
-			if detail.OriginalUnits > detail.Price.Final {
-				priceStat.Detail = fmt.Sprintf(t.wishTarget.wasPriceDiscount, formatCurrencyAmount(detail.Price.Currency, detail.OriginalUnits), detail.Price.DiscountPercent)
-			} else {
-				priceStat.Detail = fmt.Sprintf(t.discount, detail.Price.DiscountPercent)
-			}
-		} else if met {
-			priceStat.Tone = wire.TonePositive
-		}
-	case detail.IsFree:
-		priceStat.Value = t.freeToPlay
-		priceStat.Tone = wire.TonePositive
-	case detail.ComingSoon:
-		priceStat.Value = t.wishTarget.comingSoon
-		priceStat.Detail = t.wishTarget.unreleasedHint
-	default:
-		priceStat.Value = t.wishTarget.unpriced
-	}
-
-	stats := []wire.Stat{
-		priceStat,
-		{Label: t.wishTarget.regionCurrency, Value: country + " · " + currency},
-	}
-	if detail.ReleaseDate != "" {
-		stats = append(stats, wire.Stat{Label: t.storeUI.releaseDate, Value: detail.ReleaseDate})
-	} else if len(detail.Platforms) > 0 {
-		stats = append(stats, wire.Stat{Label: t.storeUI.platforms, Value: formatStorePlatforms(detail.Platforms)})
-	}
-
+	stats := buildStoreOverviewStats(t, richDetail, reviews, country, currency, met)
 	overview.Items = append(overview.Items, wire.Component{Type: wire.ComponentStatGrid, Stats: stats})
 	if detail.ShortDescription != "" {
 		overview.Items = append(overview.Items, wire.Component{
 			Type:  wire.ComponentText,
-			Key:   "store-desc-" + appIDText(st.AppID),
+			Key:   "store-desc-" + id,
 			Text:  truncateRunes(detail.ShortDescription, 500),
 			Style: "secondary",
 		})
 	}
+	if !st.StoreRegions {
+		overview.Items = append(overview.Items, wire.Component{
+			Type:   wire.ComponentButton,
+			Key:    "store-regional-prices-open",
+			Title:  t.storeUI.compareRegionsBtn,
+			Action: &wire.Action{ID: storeRegionalPricesAction},
+		})
+	}
 	overview.Items = append(overview.Items,
-		wire.Component{Type: wire.ComponentLink, Key: "store-link-" + appIDText(st.AppID), Title: t.wishTarget.viewInStore, URL: storeLink(st.AppID)},
-		wire.Component{Type: wire.ComponentLink, Key: "store-community-" + appIDText(st.AppID), Title: t.communityHub, URL: communityLink(st.AppID)},
+		topicEntryButton(t, st.AppID, a.hasTopic(st.AppID)),
+		wire.Component{Type: wire.ComponentLink, Key: "store-link-" + id, Title: t.wishTarget.viewInStore, URL: storeLink(st.AppID)},
+		wire.Component{Type: wire.ComponentLink, Key: "store-community-" + id, Title: t.communityHub, URL: communityLink(st.AppID)},
 	)
+
+	sections := []wire.Section{overview}
+
+	if gallery := storeScreenshotsSection(t, st.AppID, richDetail.Artwork); gallery != nil {
+		sections = append(sections, *gallery)
+	}
+
+	if st.StoreRegions && a.publicStore != nil {
+		quotes := a.publicStore.fetchRegionalPrices(ctx, st.AppID, t.storeLanguage, nil, refresh)
+		sections = append(sections, storeRegionalPricesSection(t, id, quotes))
+	}
+
+	if about := storeAboutSection(t, id, richDetail.AboutTheGame, st.StoreAboutFull); about != nil {
+		sections = append(sections, *about)
+	}
+
+	if meta := storeMetadataSection(t, id, richDetail); meta != nil {
+		sections = append(sections, *meta)
+	}
+
+	if reqs := storePCRequirementsSection(t, id, richDetail.PCRequirements); reqs != nil {
+		sections = append(sections, *reqs)
+	}
 
 	targetSection := wire.Section{Title: t.wishTarget.sectionTitle, Icon: wire.NavIconBell}
 	if targetErr != nil {
@@ -942,8 +1493,12 @@ func (a *app) publicStoreGameDetailView(ctx context.Context, d *steamData, t *te
 		if hasTarget {
 			prefill = formatPriceInput(target.MaxUnits)
 		}
+		targetDesc := t.storeUI.targetDesc
+		if d.setup == "" {
+			targetDesc = t.storeUI.accountTargetDesc
+		}
 		targetSection.Items = append(targetSection.Items,
-			wire.Component{Type: wire.ComponentText, Text: t.storeUI.targetDesc, Style: "secondary"},
+			wire.Component{Type: wire.ComponentText, Text: targetDesc, Style: "secondary"},
 			wire.Component{
 				Type:        wire.ComponentField,
 				Kind:        wire.FieldKindNumber,
@@ -971,8 +1526,456 @@ func (a *app) publicStoreGameDetailView(ctx context.Context, d *steamData, t *te
 		}
 	}
 
-	view.Sections = []wire.Section{overview, targetSection}
+	sections = append(sections, targetSection)
+	view.Sections = sections
 	return view
+}
+
+func buildStoreOverviewStats(t *text, richDetail *richStoreDetail, reviews *storeReviewSummary, country, currency string, met bool) []wire.Stat {
+	detail := &richDetail.publicStoreGameDetail
+	priceStat := wire.Stat{Label: t.wishTarget.currentPrice}
+	switch {
+	case detail.Price != nil:
+		priceStat.Value = detail.Price.FinalFormatted
+		if priceStat.Value == "" {
+			priceStat.Value = formatCurrencyAmount(detail.Price.Currency, detail.Price.Final)
+		}
+		if detail.Price.DiscountPercent > 0 {
+			priceStat.Tone = wire.TonePositive
+			if detail.OriginalUnits > detail.Price.Final {
+				priceStat.Detail = fmt.Sprintf(t.wishTarget.wasPriceDiscount, formatCurrencyAmount(detail.Price.Currency, detail.OriginalUnits), detail.Price.DiscountPercent)
+			} else {
+				priceStat.Detail = fmt.Sprintf(t.discount, detail.Price.DiscountPercent)
+			}
+		} else if met {
+			priceStat.Tone = wire.TonePositive
+		}
+	case detail.IsFree:
+		priceStat.Value = t.freeToPlay
+		priceStat.Tone = wire.TonePositive
+	case detail.ComingSoon:
+		priceStat.Value = t.wishTarget.comingSoon
+		priceStat.Detail = t.wishTarget.unreleasedHint
+	default:
+		priceStat.Value = t.wishTarget.unpriced
+	}
+
+	stats := []wire.Stat{priceStat}
+
+	if reviews != nil {
+		reviewStat := wire.Stat{Label: t.storeUI.reviewsLabel}
+		if reviews.TotalReviews > 0 {
+			reviewStat.Value = formatReviewPercent(reviews.PositivePercent)
+			countLabel := formatReviewCount(t, reviews.TotalReviews)
+			if reviews.ScoreDesc != "" {
+				reviewStat.Detail = reviews.ScoreDesc + " · " + countLabel
+			} else {
+				reviewStat.Detail = countLabel
+			}
+			switch {
+			case reviews.PositivePercent >= 70:
+				reviewStat.Tone = wire.TonePositive
+			case reviews.PositivePercent >= 40:
+				reviewStat.Tone = wire.ToneCaution
+			default:
+				reviewStat.Tone = wire.ToneDanger
+			}
+		} else {
+			reviewStat.Value = t.storeUI.noReviews
+		}
+		stats = append(stats, reviewStat)
+	}
+
+	if richDetail.SteamDeck != "" {
+		deckText, deckTone := storeDeckDisplay(t, richDetail.SteamDeck)
+		stats = append(stats, wire.Stat{
+			Label: t.storeUI.deckLabel,
+			Value: deckText,
+			Tone:  deckTone,
+		})
+	}
+
+	if detail.ReleaseDate != "" {
+		stats = append(stats, wire.Stat{Label: t.storeUI.releaseDate, Value: detail.ReleaseDate})
+	} else if len(detail.Platforms) > 0 {
+		stats = append(stats, wire.Stat{Label: t.storeUI.platforms, Value: formatStorePlatforms(detail.Platforms)})
+	}
+
+	stats = append(stats, wire.Stat{Label: t.wishTarget.regionCurrency, Value: country + " · " + currency})
+	return stats
+}
+
+func formatReviewPercent(pct float64) string {
+	rounded := math.Round(pct*10) / 10
+	if rounded == math.Trunc(rounded) {
+		return fmt.Sprintf("%.0f%%", rounded)
+	}
+	return fmt.Sprintf("%.1f%%", rounded)
+}
+
+func formatReviewCount(t *text, n uint32) string {
+	if n == 1 {
+		return t.storeUI.reviewsCountOne
+	}
+	return fmt.Sprintf(t.storeUI.reviewsCountMany, formatGroupedUint(uint64(n)))
+}
+
+func formatGroupedUint(n uint64) string {
+	raw := strconv.FormatUint(n, 10)
+	if len(raw) <= 3 {
+		return raw
+	}
+	var out strings.Builder
+	rem := len(raw) % 3
+	if rem > 0 {
+		out.WriteString(raw[:rem])
+	}
+	for i := rem; i < len(raw); i += 3 {
+		if out.Len() > 0 {
+			out.WriteByte(',')
+		}
+		out.WriteString(raw[i : i+3])
+	}
+	return out.String()
+}
+
+func storeDeckDisplay(t *text, status string) (string, string) {
+	switch status {
+	case "verified":
+		return t.storeUI.deckVerified, wire.TonePositive
+	case "playable":
+		return t.storeUI.deckPlayable, wire.ToneCaution
+	case "unsupported":
+		return t.storeUI.deckUnsupported, wire.ToneDanger
+	default:
+		return t.storeUI.deckUnknown, ""
+	}
+}
+
+func storeScreenshotsSection(t *text, appID uint32, art appArtwork) *wire.Section {
+	var tiles []wire.Tile
+	id := appIDText(appID)
+	for _, path := range art.ScreenshotPaths {
+		if path == "" {
+			continue
+		}
+		ref := appScreenshotRef(appID, path)
+		if ref == "" {
+			continue
+		}
+		idx := len(tiles) + 1
+		tiles = append(tiles, wire.Tile{
+			Key:   fmt.Sprintf("store-ss-%s-%d", id, idx),
+			Title: truncateRunes(fmt.Sprintf(t.storeUI.screenshotLabel, idx), 40),
+			Image: &wire.ImageSource{Ref: ref},
+		})
+	}
+	if len(tiles) == 0 {
+		return nil
+	}
+	return &wire.Section{
+		Title:     t.storeUI.screenshotsSection,
+		Icon:      wire.NavIconCamera,
+		IconColor: "blue",
+		Items: []wire.Component{{
+			Type:  wire.ComponentCarousel,
+			Key:   "store-screenshots-" + id,
+			Width: wire.TileWidthWide,
+			Tiles: tiles,
+		}},
+	}
+}
+
+func storeRegionalPricesSection(t *text, id string, quotes []regionalPriceReading) wire.Section {
+	rows := make([][]string, 0, len(quotes))
+	hasPartial := false
+	for _, q := range quotes {
+		if q.Issue != "" || q.Stale {
+			hasPartial = true
+		}
+		regionLabel := t.storeUI.regionNames[q.Country]
+		if regionLabel == "" {
+			regionLabel = q.Country
+		}
+		finalCell, origCell, discCell := "—", "—", "—"
+		if q.Data != nil {
+			switch {
+			case q.Data.IsFree:
+				finalCell = t.freeToPlay
+			case q.Data.Price != nil:
+				finalCell = q.Data.Price.FinalFormatted
+				if finalCell == "" {
+					finalCell = formatCurrencyAmount(q.Data.Price.Currency, q.Data.Price.Final)
+				}
+				if q.Data.OriginalFormatted != "" {
+					origCell = q.Data.OriginalFormatted
+				} else if q.Data.OriginalUnits > 0 {
+					origCell = formatCurrencyAmount(q.Data.Price.Currency, q.Data.OriginalUnits)
+				}
+				if q.Data.Price.DiscountPercent > 0 {
+					discCell = fmt.Sprintf("-%d%%", q.Data.Price.DiscountPercent)
+				}
+			default:
+				finalCell = t.wishTarget.unpriced
+			}
+		}
+		rows = append(rows, []string{regionLabel, finalCell, origCell, discCell})
+	}
+	sec := wire.Section{
+		Title:     t.storeUI.regionalSection,
+		Icon:      wire.NavIconMoney,
+		IconColor: "green",
+		Items: []wire.Component{
+			{
+				Type:    wire.ComponentTable,
+				Key:     "store-regional-table-" + id,
+				Caption: t.storeUI.regionalTableCaption,
+				Columns: []wire.TableColumn{
+					{Title: t.storeUI.colRegion, Align: wire.TableAlignStart},
+					{Title: t.storeUI.colFinalPrice, Align: wire.TableAlignEnd},
+					{Title: t.storeUI.colOriginalPrice, Align: wire.TableAlignEnd},
+					{Title: t.storeUI.colDiscount, Align: wire.TableAlignEnd},
+				},
+				Rows: rows,
+			},
+			{
+				Type:   wire.ComponentButton,
+				Key:    "store-regional-prices-hide",
+				Title:  t.storeUI.hideRegionsBtn,
+				Action: &wire.Action{ID: storeRegionalPricesAction},
+			},
+		},
+	}
+	if hasPartial {
+		sec.Footer = t.storeUI.regionalPartialNote
+	}
+	return sec
+}
+
+func storeAboutSection(t *text, id, about string, expanded bool) *wire.Section {
+	about = strings.TrimSpace(about)
+	if about == "" {
+		return nil
+	}
+	long := utf8.RuneCountInString(about) > storeAboutPreviewRunes
+	shown := about
+	if long && !expanded {
+		shown = truncateRunes(about, storeAboutPreviewRunes)
+	}
+	items := []wire.Component{safeStoreMarkdown("store-about-md-"+id, shown)}
+	if long {
+		btnTitle := t.storeUI.showFullAbout
+		if expanded {
+			btnTitle = t.storeUI.collapseAbout
+		}
+		items = append(items, wire.Component{
+			Type:   wire.ComponentButton,
+			Key:    "store-about-toggle-" + id,
+			Title:  btnTitle,
+			Action: &wire.Action{ID: storeAboutToggleAction},
+		})
+	}
+	return &wire.Section{
+		Title: t.storeUI.aboutSection,
+		Icon:  wire.NavIconDoc,
+		Items: items,
+	}
+}
+
+func safeStoreMarkdown(key, md string) wire.Component {
+	probe := &wire.View{
+		Title: "Steam",
+		Sections: []wire.Section{{
+			Items: []wire.Component{{
+				Type: wire.ComponentMarkdown,
+				Key:  key,
+				Text: md,
+			}},
+		}},
+	}
+	if wire.CheckView(probe) == nil {
+		return wire.Component{
+			Type: wire.ComponentMarkdown,
+			Key:  key,
+			Text: md,
+		}
+	}
+	return wire.Component{
+		Type:  wire.ComponentText,
+		Key:   key,
+		Text:  truncateRunes(md, wire.StringMost),
+		Style: "secondary",
+	}
+}
+
+func storeMetadataSection(t *text, id string, d *richStoreDetail) *wire.Section {
+	var items []wire.Component
+	if len(d.Developers) > 0 {
+		items = append(items, wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "store-meta-dev-" + id,
+			Title:    t.storeUI.developers,
+			Subtitle: truncateRunes(strings.Join(d.Developers, ", "), 300),
+			Icon:     wire.NavIconPerson,
+		})
+	}
+	if len(d.Publishers) > 0 {
+		items = append(items, wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "store-meta-pub-" + id,
+			Title:    t.storeUI.publishers,
+			Subtitle: truncateRunes(strings.Join(d.Publishers, ", "), 300),
+			Icon:     wire.NavIconBank,
+		})
+	}
+	if len(d.Genres) > 0 {
+		items = append(items, wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "store-meta-genres-" + id,
+			Title:    t.storeUI.genres,
+			Subtitle: truncateRunes(strings.Join(d.Genres, " · "), 300),
+			Icon:     wire.NavIconTag,
+		})
+	}
+	if len(d.Platforms) > 0 {
+		items = append(items, wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "store-meta-platforms-" + id,
+			Title:    t.storeUI.platforms,
+			Subtitle: formatStorePlatforms(d.Platforms),
+			Icon:     wire.NavIconTv,
+		})
+	}
+	if d.SteamDeck != "" {
+		deckText, deckTone := storeDeckDisplay(t, d.SteamDeck)
+		badge := &wire.Badge{Text: deckText}
+		if deckTone != "" {
+			badge.Tone = deckTone
+		}
+		items = append(items, wire.Component{
+			Type:  wire.ComponentRow,
+			Key:   "store-meta-deck-" + id,
+			Title: t.storeUI.deckLabel,
+			Badge: badge,
+			Icon:  wire.NavIconCheck,
+		})
+	}
+	if features := formatStoreFeatures(t, d.Features, d.Categories); features != "" {
+		items = append(items, wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "store-meta-features-" + id,
+			Title:    t.storeUI.features,
+			Subtitle: truncateRunes(features, 400),
+			Icon:     wire.NavIconStar,
+		})
+	}
+	if d.SupportedLanguages != "" {
+		items = append(items, wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "store-meta-langs-" + id,
+			Title:    t.storeUI.languages,
+			Subtitle: truncateRunes(d.SupportedLanguages, 400),
+			Icon:     wire.NavIconChat,
+		})
+	}
+	if d.DLCCount > 0 {
+		dlcVal := t.storeUI.dlcCountOne
+		if d.DLCCount > 1 {
+			dlcVal = fmt.Sprintf(t.storeUI.dlcCountMany, d.DLCCount)
+		}
+		items = append(items, wire.Component{
+			Type:     wire.ComponentRow,
+			Key:      "store-meta-dlc-" + id,
+			Title:    t.storeUI.dlcLabel,
+			Subtitle: t.storeUI.dlcHint,
+			Value:    dlcVal,
+			Icon:     wire.NavIconExtension,
+		})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	return &wire.Section{
+		Title: t.storeUI.metadataSection,
+		Icon:  wire.NavIconInfo,
+		Items: items,
+	}
+}
+
+func formatStoreFeatures(t *text, f *discoveryFeatures, categories []discoveryCategory) string {
+	var labels []string
+	add := func(label string) {
+		if label != "" && !slices.Contains(labels, label) {
+			labels = append(labels, label)
+		}
+	}
+	if f != nil {
+		if f.SinglePlayer {
+			add(t.storeUI.featSinglePlayer)
+		}
+		if f.Multiplayer {
+			add(t.storeUI.featMultiplayer)
+		}
+		if f.OnlineCoop {
+			add(t.storeUI.featOnlineCoop)
+		}
+		if f.LocalCoop {
+			add(t.storeUI.featLocalCoop)
+		}
+		if f.Coop && !f.OnlineCoop && !f.LocalCoop {
+			add(t.storeUI.featCoop)
+		}
+		switch f.Controller {
+		case "full":
+			add(t.storeUI.featControllerFull)
+		case "partial":
+			add(t.storeUI.featControllerPartial)
+		}
+	}
+	for _, cat := range categories {
+		switch cat.ID {
+		case 22:
+			add(t.storeUI.featAchievements)
+		case 23:
+			add(t.storeUI.featCloud)
+		case 30:
+			add(t.storeUI.featWorkshop)
+		case 29:
+			add(t.storeUI.featTradingCards)
+		}
+	}
+	if len(labels) == 0 {
+		for _, cat := range categories[:min(len(categories), 6)] {
+			add(cat.Name)
+		}
+	}
+	return strings.Join(labels, " · ")
+}
+
+func storePCRequirementsSection(t *text, id string, req storePCRequirements) *wire.Section {
+	minText := strings.TrimSpace(req.Minimum)
+	recText := strings.TrimSpace(req.Recommended)
+	if minText == "" && recText == "" {
+		return nil
+	}
+	var items []wire.Component
+	if minText != "" {
+		items = append(items,
+			wire.Component{Type: wire.ComponentText, Key: "store-req-min-head-" + id, Text: t.storeUI.pcReqMinimum, Style: "headline"},
+			wire.Component{Type: wire.ComponentText, Key: "store-req-min-body-" + id, Text: truncateRunes(minText, 1800), Style: "secondary"},
+		)
+	}
+	if recText != "" {
+		items = append(items,
+			wire.Component{Type: wire.ComponentText, Key: "store-req-rec-head-" + id, Text: t.storeUI.pcReqRecommended, Style: "headline"},
+			wire.Component{Type: wire.ComponentText, Key: "store-req-rec-body-" + id, Text: truncateRunes(recText, 1800), Style: "secondary"},
+		)
+	}
+	return &wire.Section{
+		Title: t.storeUI.pcReqSection,
+		Icon:  wire.NavIconSettings,
+		Items: items,
+	}
 }
 
 func publicStoreDetailCurrency(detail *publicStoreGameDetail, saved *WishlistTarget, country string) string {
@@ -1008,11 +2011,30 @@ func (a *app) storeTargetAction(ctx context.Context, r *ext.UIRequest, t *text, 
 	defer cancel()
 	d := a.steamData
 
-	if r.Action == wishlistTargetClearAction {
-		if issue := d.clearWishlistTarget(ctx, publicTargetScope, st.AppID); issue != "" {
+	targetScope := publicTargetScope
+	country := d.publicStoreCountry()
+	renderBack := func() *wire.View { return a.publicStorePage(ctx, d, t, st, false) }
+	if d.setup == "" {
+		if !validSteamID(st.TargetAccount) {
+			return nil, invalid(t.invalidAction)
+		}
+		id, issue := d.confirmedAccountID(ctx, true)
+		if issue != "" {
 			return nil, &ext.Error{Code: string(issue), Message: t.message(issue, false)}
 		}
-		return &wire.ActionResult{View: a.publicStorePage(ctx, d, t, st, false), Toast: t.wishTarget.cleared}, nil
+		if id != st.TargetAccount {
+			return nil, invalid(t.wishTarget.accountChanged)
+		}
+		targetScope = id
+		country = d.storeCountry(ctx, id)
+		renderBack = func() *wire.View { return a.accountPage(ctx, d, t, st, false) }
+	}
+
+	if r.Action == wishlistTargetClearAction {
+		if issue := d.clearWishlistTarget(ctx, targetScope, st.AppID); issue != "" {
+			return nil, &ext.Error{Code: string(issue), Message: t.message(issue, false)}
+		}
+		return &wire.ActionResult{View: renderBack(), Toast: t.wishTarget.cleared}, nil
 	}
 
 	units, ok := parsePriceUnits(r.Values[wishlistTargetPriceField])
@@ -1020,11 +2042,13 @@ func (a *app) storeTargetAction(ctx context.Context, r *ext.UIRequest, t *text, 
 		return nil, invalid(t.wishTarget.invalidPrice)
 	}
 
-	country := d.publicStoreCountry()
 	var detailPtr *publicStoreGameDetail
 	if a.publicStore != nil {
-		res := a.publicStore.fetchGameDetail(ctx, st.AppID, country, t.storeLanguage, false)
-		detailPtr = res.Data
+		page := a.publicStore.fetchRichStorePage(ctx, st.AppID, country, t.storeLanguage, false)
+		if page.Detail.Data != nil {
+			d := page.Detail.Data.publicStoreGameDetail
+			detailPtr = &d
+		}
 		if detailPtr == nil {
 			if known, found := a.publicStore.lookupKnown(st.AppID); found {
 				detailPtr = &publicStoreGameDetail{AppID: known.AppID, Price: known.Price}
@@ -1033,7 +2057,7 @@ func (a *app) storeTargetAction(ctx context.Context, r *ext.UIRequest, t *text, 
 	}
 	var savedPtr *WishlistTarget
 	if d.stores.targets != nil {
-		if existing, found, err := d.stores.targets.Get(publicTargetScope, st.AppID); err == nil && found {
+		if existing, found, err := d.stores.targets.Get(targetScope, st.AppID); err == nil && found {
 			savedPtr = &existing
 		}
 	}
@@ -1044,9 +2068,9 @@ func (a *app) storeTargetAction(ctx context.Context, r *ext.UIRequest, t *text, 
 		now = a.publicStore.now().UTC()
 	}
 	target := WishlistTarget{AppID: st.AppID, Currency: currency, MaxUnits: units, UpdatedAt: now}
-	if issue := d.saveWishlistTarget(ctx, publicTargetScope, target); issue != "" {
+	if issue := d.saveWishlistTarget(ctx, targetScope, target); issue != "" {
 		return nil, &ext.Error{Code: string(issue), Message: t.message(issue, false)}
 	}
 	toast := fmt.Sprintf(t.wishTarget.savedToast, formatCurrencyAmount(currency, units))
-	return &wire.ActionResult{View: a.publicStorePage(ctx, d, t, st, false), Toast: toast}, nil
+	return &wire.ActionResult{View: renderBack(), Toast: toast}, nil
 }

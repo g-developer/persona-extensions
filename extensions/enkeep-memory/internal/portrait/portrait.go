@@ -55,6 +55,9 @@ const (
 	SourceMultiScene     = "multi_scene"
 	SourceUserEdited     = "user_edited"
 	SourceLedgerSynced   = "ledger_synced"
+	// SourceOverviewSynth is a claim the periodic overview handed to the portrait (v0.7 single source): carried across
+	// rebuilds like a user edit, unless a rebuilt claim of the same dimension already covers its lineage.
+	SourceOverviewSynth = "overview_synth"
 
 	// PortraitClaim.Confidence values.
 	ConfidenceHigh   = "high"
@@ -205,6 +208,12 @@ type PortraitQuote struct {
 	Source string `json:"source,omitempty"`
 }
 
+// BioSentence binds one sentence of BioOverview to the 1-3 confirmed general claim IDs that support it (v0.7 D14).
+type BioSentence struct {
+	Text     string   `json:"text"`
+	ClaimIDs []string `json:"claim_ids"`
+}
+
 // PortraitClaim is one structured claim inside one of the 10 portrait dimensions (v0.5 §4.2).
 type PortraitClaim struct {
 	ID              string          `json:"id"`
@@ -251,6 +260,7 @@ type Portrait struct {
 	Mode               string             `json:"mode"`
 	BasisHash          string             `json:"basis_hash"`
 	BioOverview        string             `json:"bio_overview,omitempty"`
+	BioSentences       []BioSentence      `json:"bio_sentences,omitempty"`
 	Sections           []DimensionSection `json:"sections"`
 	ConfirmedCount     int                `json:"confirmed_count"`
 	GuardrailCount     int                `json:"guardrail_count"`

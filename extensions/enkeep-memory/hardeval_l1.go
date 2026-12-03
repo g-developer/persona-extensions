@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -24,6 +25,22 @@ import (
 // (YYYY-MM-DD) and evidence lines strictly before cutoff, with Count and Last recomputed so neither entry.Score,
 // entry.Hard nor L1 synthesis can peek at post-cutoff data (unified design §3.2).
 func sliceStateBefore(st *store.State, cutoff string) *store.State {
+	return sliceStateBeforeWithMode(st, cutoff, sliceByFirstSeen)
+}
+
+// sliceStateBeforeWithMode returns a shallow-cloned, time-clean view of st before cutoff (YYYY-MM-DD).
+// Under sliceByIngestedAt, entries with IngestedAt >= cutoff are also excluded (falling back to First when unset).
+func sliceStateBeforeWithMode(st *store.State, cutoff, sliceBy string) *store.State {
+	return sliceStateBeforeOpt(st, cutoff, sliceBy, false)
+}
+
+// sliceStateBeforeShared is sliceStateBeforeWithMode for readers that never change an entry: an entry the slice leaves
+// exactly as it is (reflect.DeepEqual) is st's own pointer, so only the entries the cutoff changes are copies.
+func sliceStateBeforeShared(st *store.State, cutoff, sliceBy string) *store.State {
+	return sliceStateBeforeOpt(st, cutoff, sliceBy, true)
+}
+
+func sliceStateBeforeOpt(st *store.State, cutoff, sliceBy string, share bool) *store.State {
 	if st == nil || cutoff == "" {
 		return st
 	}
@@ -48,6 +65,11 @@ func sliceStateBefore(st *store.State, cutoff string) *store.State {
 	for id, e := range st.Entries {
 		if e == nil || (e.First != "" && e.First >= cutoff) {
 			continue
+		}
+		if isIngestedAtSlice(sliceBy) {
+			if d := heEntrySliceDay(e, sliceBy); d != "" && d >= cutoff {
+				continue
+			}
 		}
 		cp := *e
 		// Observed week sets are written over the full history (migrate-v06): drop weeks at or after cutoff.
@@ -105,6 +127,10 @@ func sliceStateBefore(st *store.State, cutoff string) *store.State {
 		}
 		if len(e.Members) > 0 {
 			cp.Members = slices.Clone(e.Members)
+		}
+		if share && reflect.DeepEqual(&cp, e) {
+			out.Entries[id] = e
+			continue
 		}
 		out.Entries[id] = &cp
 	}

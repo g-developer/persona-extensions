@@ -671,7 +671,19 @@ func TestFullVisualViewsAndUIImageConformance(t *testing.T) {
 		}
 
 		// Verify clicking a recent gallery tile opens detail with hero banner.
-		detail := act(t, h, nav, overview, overview.Sections[1].Items[0].Tiles[0].Action.ID, nil)
+		var recentTileAction string
+		for _, sec := range overview.Sections {
+			for _, item := range sec.Items {
+				if item.Type == wire.ComponentGrid && len(item.Tiles) > 0 && item.Tiles[0].Action != nil {
+					recentTileAction = item.Tiles[0].Action.ID
+					break
+				}
+			}
+		}
+		if recentTileAction == "" {
+			t.Fatalf("locale %s overview missing recent gallery tile", locale)
+		}
+		detail := act(t, h, nav, overview, recentTileAction, nil)
 		if detail.Sections[0].Items[0].Type != wire.ComponentImage {
 			t.Fatalf("detail view did not open with hero image")
 		}
@@ -754,8 +766,8 @@ func TestFullVisualViewsAndUIImageConformance(t *testing.T) {
 	})
 	nav := wire.UIParams{Contribution: extensionID, Size: wire.SizeFull, Placement: wire.PlacementNavPage, UIVersion: 12, Locale: "zh-Hans"}
 	degradedView := viewAnswer(t, hBroken, nav)
-	if len(degradedView.Sections) != 5 {
-		t.Fatalf("CDN outage blocked or truncated page rendering: %d sections", len(degradedView.Sections))
+	if len(degradedView.Sections) != 3 || degradedView.Tabs == nil {
+		t.Fatalf("CDN outage blocked or truncated page rendering: %d sections, tabs=%+v", len(degradedView.Sections), degradedView.Tabs)
 	}
 	var img wire.UIImage
 	if err := hBroken.Call("ui.image", wire.UIImageParams{Contribution: extensionID, Ref: appHeaderRef(firstApp)}, &img); err == nil {

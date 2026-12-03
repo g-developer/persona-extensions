@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -328,7 +329,7 @@ type RulebookRule struct {
 	Tags        []string
 }
 
-// ResidentOptions configures optional v0.6 standing compilation gates and allocator A/B selection.
+// ResidentOptions configures optional v0.6/v0.7 standing compilation gates, allocator A/B selection, and layout.
 type ResidentOptions struct {
 	// AllocMode selects StandingAllocV06 (default, empty) or StandingAllocV05 (legacy three-tier for M3 A/B).
 	AllocMode string
@@ -338,12 +339,19 @@ type ResidentOptions struct {
 	Tombstones []entry.LineageTombstone
 	// AsOfDay (YYYY-MM-DD) evaluates workflow_policy 60-day quiet decay; empty defaults to nowFn().
 	AsOfDay string
+	// E1MinLayout enables the v0.7 E1-min >4K standing slot order:
+	//   [热] -> [界] core (first maxGuard(4K)=4) -> [硬] (Band 2 hard items) -> [界] ext -> [画] -> [契] -> [原].
+	// Budgets <= BudgetTier4K always follow the exact 0.6.2 branch byte-for-byte. Default false.
+	E1MinLayout bool
+	// ResidentHardFirst stays false by default (frozen after Round 1 NO-GO adjudication).
+	ResidentHardFirst bool
 }
 
 const (
 	extraKindRulebookDedup = "rulebook_dedup"
 	extraKindStandingAlloc = "standing_alloc"
 	extraKindTombstone     = "lineage_tombstone"
+	extraKindE1Min         = "e1_min"
 )
 
 // NormalizeStandingAllocMode canonicalizes a standing allocator mode string ("v05" or "v06", defaulting to "v06").
@@ -392,6 +400,19 @@ func StandingAllocExtra(mode string) Extra {
 	return Extra{
 		L1Kind: extraKindStandingAlloc,
 		Group:  NormalizeStandingAllocMode(mode),
+	}
+}
+
+// E1MinExtra returns a carrier Extra enabling or disabling v0.7 E1-min pool hygiene and >4K standing layout
+// (default off; 100% compatible with the Hub memory.entries wire protocol).
+func E1MinExtra(enabled bool) Extra {
+	v := "false"
+	if enabled {
+		v = "true"
+	}
+	return Extra{
+		L1Kind: extraKindE1Min,
+		Group:  v,
 	}
 }
 
@@ -645,9 +666,16 @@ func residentWithinWithTrace(cands []Candidate, total, most int, wantTrace bool,
 				continue
 			}
 		}
-		// Band 0 Hot Slot I-2 safety gate: adhoc shells, S6 reporting scripts, and grant_or_relax polarity never enter Band 0.
+		// Band 0 Hot Slot I-2 & v0.7 D12 safety gate: adhoc shells, S6 reporting scripts, ephemeral, and grant_or_relax polarity never enter Band 0.
 		if b == BucketHot {
 			stripped := StripStandingTag(c.Text)
+			if strings.EqualFold(strings.TrimSpace(c.MemoryClassV06), string(entry.ClassEphemeral)) {
+				if c.ID != "" {
+					blockedHotDisp[c.ID] = entry.ExitDispExcluded
+					blockedHotReason[c.ID] = entry.ExitReasonEphemeralExpired
+				}
+				continue
+			}
 			if entry.IsAdhocIncidentShellText(stripped) {
 				if c.ID != "" {
 					blockedHotDisp[c.ID] = entry.ExitDispExcluded
@@ -1341,19 +1369,60 @@ func residentWithinWithTrace(cands []Candidate, total, most int, wantTrace bool,
 		}
 	}
 
-	// Output order (§6.2): Band 0 (Hot) -> Band 1A ([界]) -> Band 1B ([画]) -> Band 2 ([硬]/[契]) -> Band 3 ([原]).
+	// Output order:
+	//   - Default (or total <= BudgetTier4K, exact 0.6.2 byte-for-byte parity):
+	//     Band 0 (Hot) -> Band 1A ([界]) -> Band 1B ([画]) -> Band 2 ([硬]/[契]) -> Band 3 ([原]).
+	//   - E1-min (opts.E1MinLayout && total > BudgetTier4K, with resident_hard_first=false):
+	//     Band 0 (Hot) -> Band 1A core (first maxGuard(4K)=4) -> Band 2 [硬] (primary hard items) ->
+	//     Band 1A ext -> Band 1B ([画]) -> Band 2 [契] -> Band 3 ([原]).
 	out := make([]Candidate, 0, len(hotChosen)+len(guardChosen)+len(profChosen)+len(contChosen)+len(princChosen))
-	out = append(out, hotChosen...)
-	out = append(out, guardChosen...)
-	for _, sec := range [][]Candidate{profChosen, contChosen, princChosen} {
-		for _, c := range sec {
-			if c.isPrimary() {
-				out = append(out, c)
+	if opts.E1MinLayout && total > BudgetTier4K {
+		coreN := min(len(guardChosen), AllocateStandingBudget(BudgetTier4K).MaxGuardrailLines)
+		orderedBand := func(sec []Candidate) []Candidate {
+			res := make([]Candidate, 0, len(sec))
+			for _, c := range sec {
+				if c.isPrimary() {
+					res = append(res, c)
+				}
+			}
+			for _, c := range sec {
+				if !c.isPrimary() {
+					res = append(res, c)
+				}
+			}
+			return res
+		}
+		profOrdered := orderedBand(profChosen)
+		contOrdered := orderedBand(contChosen)
+		princOrdered := orderedBand(princChosen)
+		var band2Hard, band2Cont []Candidate
+		for _, c := range contOrdered {
+			if chosenSlot[c.ID] == SlotBand2Hard && (!contHasPrimary || c.isPrimary()) {
+				band2Hard = append(band2Hard, c)
+			} else {
+				band2Cont = append(band2Cont, c)
 			}
 		}
-		for _, c := range sec {
-			if !c.isPrimary() {
-				out = append(out, c)
+		out = append(out, hotChosen...)
+		out = append(out, guardChosen[:coreN]...)
+		out = append(out, band2Hard...)
+		out = append(out, guardChosen[coreN:]...)
+		out = append(out, profOrdered...)
+		out = append(out, band2Cont...)
+		out = append(out, princOrdered...)
+	} else {
+		out = append(out, hotChosen...)
+		out = append(out, guardChosen...)
+		for _, sec := range [][]Candidate{profChosen, contChosen, princChosen} {
+			for _, c := range sec {
+				if c.isPrimary() {
+					out = append(out, c)
+				}
+			}
+			for _, c := range sec {
+				if !c.isPrimary() {
+					out = append(out, c)
+				}
 			}
 		}
 	}
@@ -1894,32 +1963,74 @@ func matchesHubRulebook(c Candidate, rules []RulebookRule) (bool, string) {
 //  2. bigram Jaccard(core(x), core(c)) >= 0.45, OR
 //  3. bigram Overlap(core(x), core(c)) >= 0.60 with at least sameCoverageShared shared bigrams
 //     (or full canonical containment for very short lines).
+//
+// The texts are compared through their precomputed bigram sets (norm's *Sets functions, bit-identical to Jaccard,
+// Shared, Overlap and Contains on the texts): c's once per call, a chosen line's once per text (chosenCoverText),
+// instead of normalizing both texts again for every pair.
 func coveredByStanding(c Candidate, chosen []Candidate) (bool, string) {
-	tc := coldCore(c.Text)
-	tcStripped := StripStandingTag(strings.TrimSpace(c.Text))
+	var tc *coverText
 	for _, x := range chosen {
 		if sharesCoverageLineage(c, x) {
 			return true, x.ID
 		}
-		if tcStripped == "" {
+		if tc == nil {
+			tc = newCoverText(c.Text)
+		}
+		if tc.stripped == "" {
 			continue
 		}
-		txStripped := StripStandingTag(strings.TrimSpace(x.Text))
-		if norm.Jaccard(txStripped, tcStripped) >= sameRule {
+		tx := chosenCoverText(x.Text)
+		if norm.JaccardSets(tx.strippedSet, tc.strippedSet) >= sameRule {
 			return true, x.ID
 		}
-		tx := coldCore(x.Text)
-		if norm.Jaccard(tx, tc) >= sameRule {
+		if norm.JaccardSets(tx.coreSet, tc.coreSet) >= sameRule {
 			return true, x.ID
 		}
-		if norm.Shared(tx, tc) >= sameCoverageShared && norm.Overlap(tx, tc) >= sameCoverageOverlap {
+		if norm.SharedSets(tx.coreSet, tc.coreSet) >= sameCoverageShared && norm.OverlapSets(tx.coreSet, tc.coreSet) >= sameCoverageOverlap {
 			return true, x.ID
 		}
-		if utf8.RuneCountInString(norm.Q(tc)) >= 4 && norm.Contains(tx, tc) {
+		// norm.Contains(core(x), core(c)): the canonical forms (Canon is norm.Q of the text) contain one another.
+		if q := tc.coreSet.Canon(); utf8.RuneCountInString(q) >= 4 && strings.Contains(tx.coreSet.Canon(), q) {
 			return true, x.ID
 		}
 	}
 	return false, ""
+}
+
+// coverText is a text's forms as coveredByStanding compares them: the line without its standing tag, and the bigram
+// sets of that line and of its cold core.
+type coverText struct {
+	stripped    string
+	strippedSet norm.BigramSet
+	coreSet     norm.BigramSet
+}
+
+func newCoverText(text string) *coverText {
+	stripped := StripStandingTag(strings.TrimSpace(text))
+	return &coverText{stripped: stripped, strippedSet: norm.NewBigramSet(stripped), coreSet: norm.NewBigramSet(coldCore(text))}
+}
+
+// coverTextMax bounds coverTexts: a compile compares thousands of candidates with the same few hundred chosen lines.
+const coverTextMax = 4096
+
+// coverTexts memoizes the chosen lines' coverText by text (pure functions of the text, so any caller may share them).
+var coverTexts struct {
+	sync.Mutex
+	m map[string]*coverText
+}
+
+func chosenCoverText(text string) *coverText {
+	coverTexts.Lock()
+	defer coverTexts.Unlock()
+	if ct := coverTexts.m[text]; ct != nil {
+		return ct
+	}
+	if coverTexts.m == nil || len(coverTexts.m) >= coverTextMax {
+		coverTexts.m = make(map[string]*coverText)
+	}
+	ct := newCoverText(text)
+	coverTexts.m[text] = ct
+	return ct
 }
 
 // hasConditionalPoles reports whether a principle line already states balanced two-sided conditions ("两端：" or
@@ -2538,6 +2649,11 @@ func HotSlotCandidate(st *store.State, e *entry.Entry, tpl map[string]bool, now 
 	if permPol == entry.PermissionGrantOrRelax {
 		return Candidate{}, false
 	}
+	// v0.7 D12 / Dispute 6 Band 0 secondary gate: only direct self-correction or durable=true entries pass,
+	// excluding one_off, ephemeral, adhoc_shell, and grant_or_relax so they never consume Band 0's 4 slots.
+	if !entry.PassesBand0SecondaryGate(e) {
+		return Candidate{}, false
+	}
 	if entry.TemplateOnlyWith(e, tpl, st.QuoteOf) || (entry.CoveredBy(e) != "" && coverLive(st, e)) {
 		return Candidate{}, false
 	}
@@ -2586,6 +2702,9 @@ func UnabsorbedRuleHotCandidate(st *store.State, e *entry.Entry, tpl map[string]
 	}
 	permPol := entry.ClassifyEntryPermissionPolarity(e, "")
 	if permPol == entry.PermissionGrantOrRelax {
+		return Candidate{}, false
+	}
+	if !(e.Pinned && isUserOwned) && !entry.PassesBand0SecondaryGate(e) {
 		return Candidate{}, false
 	}
 	if !export.Usable(st, e) || entry.TemplateOnlyWith(e, tpl, st.QuoteOf) || (entry.CoveredBy(e) != "" && coverLive(st, e)) {

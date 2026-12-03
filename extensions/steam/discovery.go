@@ -32,13 +32,12 @@ const (
 //go:embed skills/steam-game-discovery/SKILL.md
 var discoverySkill []byte
 
-// The Hub reads this data contribution when rendering skills. Publish it only
-// while both the contribution switch and the discovery token gate are on.
-func syncDiscoverySkill(dataDir string, enabled bool) error {
+// Publish the skill where the Hub reads its data contribution while enabled.
+func syncSteamSkill(dataDir, skillDir, skillID string, content []byte, enabled bool) error {
 	if dataDir == "" {
 		return nil
 	}
-	dir := filepath.Join(dataDir, discoverySkillDir, discoverySkillID)
+	dir := filepath.Join(dataDir, skillDir, skillID)
 	path := filepath.Join(dir, "SKILL.md")
 	if !enabled {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -46,8 +45,8 @@ func syncDiscoverySkill(dataDir string, enabled bool) error {
 		}
 		return nil
 	}
-	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(discoverySkill)) {
-		if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, discoverySkill) {
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(content)) {
+		if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, content) {
 			return nil
 		}
 	}
@@ -59,7 +58,7 @@ func syncDiscoverySkill(dataDir string, enabled bool) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, writeErr := f.Write(discoverySkill)
+	_, writeErr := f.Write(content)
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
@@ -1193,6 +1192,7 @@ type discoveryReviews struct {
 type steamReviewSummary struct {
 	Total    *uint32 `json:"total_reviews"`
 	Positive *uint32 `json:"total_positive"`
+	Negative *uint32 `json:"total_negative"`
 	Label    string  `json:"review_score_desc"`
 }
 
@@ -1209,6 +1209,23 @@ func (s steamReviewSummary) stats() *discoveryReviews {
 }
 
 func (d *steamDiscovery) gameReviews(ctx context.Context, appID uint32, language string, end int64) (*discoveryReviews, problem) {
+	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
+	defer cancel()
+	summary, matching, issue := d.client.reviewSummary(ctx, appID, language, end)
+	if issue != "" {
+		return nil, issue
+	}
+	stats := summary.stats()
+	if stats == nil && matching != nil && *matching == 0 && summary.Total == nil {
+		stats = &discoveryReviews{}
+	}
+	if stats == nil || end != 0 && (matching == nil || stats.Count != *matching) {
+		return nil, problemResponse
+	}
+	return stats, ""
+}
+
+func (c steamClient) reviewSummary(ctx context.Context, appID uint32, language string, end int64) (steamReviewSummary, *uint32, problem) {
 	input := map[string]any{
 		"appid": appID, "filter": 1, "purchase_type": 0, "languages": []string{"all"}, "num_per_page": 1, "display_language": language,
 	}
@@ -1224,15 +1241,8 @@ func (d *steamDiscovery) gameReviews(ctx context.Context, appID uint32, language
 		} `json:"response"`
 	}
 	query := url.Values{"input_json": {string(payload)}}
-	if p := d.get(ctx, batchTimeout, reviewResponseBytes, apiBase+reviewsAPIPath, query, &reply); p != "" {
-		return nil, p
+	if issue := c.readBoundedJSON(ctx, apiBase+reviewsAPIPath, query, false, reviewResponseBytes, &reply); issue != "" {
+		return steamReviewSummary{}, nil, issue
 	}
-	stats := reply.Response.Summary.stats()
-	if stats == nil && reply.Response.Matching != nil && *reply.Response.Matching == 0 && reply.Response.Summary.Total == nil {
-		stats = &discoveryReviews{}
-	}
-	if stats == nil || end != 0 && (reply.Response.Matching == nil || stats.Count != *reply.Response.Matching) {
-		return nil, problemResponse
-	}
-	return stats, ""
+	return reply.Response.Summary, reply.Response.Matching, ""
 }
