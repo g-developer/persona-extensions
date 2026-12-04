@@ -7,7 +7,7 @@ description: 查待办背后 ATS 任务的进度、卡点和验收证据，或�
 
 ATS 在所选电脑的独立 git 工作目录运行 Agent 并验收，结论写回待办。
 
-直接用裸命令 `ats METHOD PATH [JSON | @文件]` 或已加载的 gate 工具 `ats_api`。别用 `work_tools_search("ats")` 判断可用性。GET 直读，每条 `POST /tasks` 由 gate 发一张确认卡。
+直接用裸命令 `ats METHOD PATH [JSON | @文件]` 或已加载的 gate 工具 `ats_api`。别用 `work_tools_search("ats")` 判断可用性。GET 直读，默认 `POST /tasks` 由 gate 发一张确认卡。
 
 - `ats GET '/tasks?todo_id=<待办 id>'`：列任务，可加 `state=`（逗号分隔，取值见第 1 条）、`priority=p0..p3`、`limit=`（默认 20）；有 `next` 就加 `after=<next>` 翻页。列表省略默认值（p2、只读、`claude`、首次尝试），仓库、验收命令见单个任务
 - `ats GET /tasks/<id>`：单个任务（长 `prompt` 只给开头，全文加 `?view=full`）；`ats GET /tasks/<id>/evidence`：证据

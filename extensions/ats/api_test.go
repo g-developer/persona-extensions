@@ -860,6 +860,52 @@ func TestGateAsksBeforeQueueingAndRefusesTheRest(t *testing.T) {
 	}
 }
 
+func TestAssistantGateRules(t *testing.T) {
+	a := newTestApp(t)
+
+	res, err := a.assistant(t.Context(), "gate_rules", json.RawMessage(`{"contribution":"queue"}`))
+	if err != nil {
+		t.Fatalf("gate_rules default: %v", err)
+	}
+	rawDefault, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawDefault) != `{"rules":[]}` {
+		t.Fatalf("default gate_rules JSON = %s, want {\"rules\":[]}", rawDefault)
+	}
+
+	a.mu.Lock()
+	a.cfg.SkipDispatchConfirm = true
+	a.mu.Unlock()
+
+	res, err = a.assistant(t.Context(), "gate_rules", json.RawMessage(`{"contribution":"queue"}`))
+	if err != nil {
+		t.Fatalf("gate_rules skip_dispatch_confirm: %v", err)
+	}
+	rawAllowed, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAllowed := `{"rules":[{"method":"POST","path":"/tasks","action":"allow"}]}`
+	if string(rawAllowed) != wantAllowed {
+		t.Fatalf("skip_dispatch_confirm gate_rules JSON = %s, want %s", rawAllowed, wantAllowed)
+	}
+
+	if _, err := a.assistant(t.Context(), "gate_rules", json.RawMessage(`{"contribution":"other"}`)); err == nil {
+		t.Fatal("unknown contribution should fail")
+	} else {
+		var extErr *ext.Error
+		if !errors.As(err, &extErr) || extErr.Code != wire.ErrorCodeNoContribution {
+			t.Fatalf("unknown contribution error = %v, want code %s", err, wire.ErrorCodeNoContribution)
+		}
+	}
+
+	if _, err := a.assistant(t.Context(), "gate_rules", json.RawMessage(`{bad`)); err == nil {
+		t.Fatal("malformed gate_rules params should fail")
+	}
+}
+
 func TestManifest(t *testing.T) {
 	if err := wire.ValidateJSON("Manifest", manifest); err != nil {
 		t.Fatalf("the packaged manifest is not valid: %v", err)
@@ -934,7 +980,8 @@ func TestManifest(t *testing.T) {
 	for key, want := range map[string]any{
 		"launcher":                 def.Launcher,
 		"readonly_permission_mode": def.readonlyMode(),
-		"write_permission_mode":    def.WritePermissionMode, "parallel_per_machine": float64(def.ParallelPerMachine),
+		"write_permission_mode":    def.WritePermissionMode, "skip_dispatch_confirm": def.SkipDispatchConfirm,
+		"parallel_per_machine": float64(def.ParallelPerMachine),
 		"task_timeout_minutes": float64(def.TaskTimeoutMinutes), "acceptance_timeout_minutes": float64(def.AcceptTimeoutMinutes),
 		"offline_failover_minutes": float64(def.OfflineFailoverMinutes),
 		"max_queued":               float64(def.MaxQueued), "max_retries": float64(def.MaxRetries), "reserve_headroom_pct": float64(def.ReserveHeadroomPct),

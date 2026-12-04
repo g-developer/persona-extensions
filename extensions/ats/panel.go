@@ -17,7 +17,10 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-const queueUI = "queue"
+const (
+	queueUI          = "queue"
+	assistantQueueID = "queue"
+)
 
 // cardUI is the card on the Overview page; a tap on it opens queueUI (persona-extension.json "opens").
 const cardUI = "queue-card"
@@ -34,6 +37,7 @@ type ExtConfig struct {
 	ParallelPerMachine     int      `json:"parallel_per_machine"`
 	ReadonlyPermissionMode string   `json:"readonly_permission_mode"`
 	WritePermissionMode    string   `json:"write_permission_mode"`
+	SkipDispatchConfirm    bool     `json:"skip_dispatch_confirm"`
 	TaskTimeoutMinutes     int      `json:"task_timeout_minutes"`
 	OfflineFailoverMinutes int      `json:"offline_failover_minutes"`
 	AcceptTimeoutMinutes   int      `json:"acceptance_timeout_minutes"`
@@ -344,13 +348,31 @@ func (a *atsApp) refreshQuota(ctx context.Context) {
 	}
 }
 
-// assistant answers assistant.credentials: what the assistant's gated command needs to reach this program's HTTP
-// API. The token is the extension's own, whose scopes include calling this extension and nothing wider of the
-// API; the gate keeps it out of the agent's sight.
-func (a *atsApp) assistant(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	if method != "credentials" {
+type assistantGateRule struct {
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	Action string `json:"action"`
+}
+
+type assistantGateRulesResult struct {
+	Rules []assistantGateRule `json:"rules"`
+}
+
+// assistant answers assistant.credentials and assistant.gate_rules for ATS's assistant command gate.
+// Credentials stay out of the agent's process via the gate proxy; dynamic gate rules allow POST /tasks only when
+// skip_dispatch_confirm is enabled in extension settings.
+func (a *atsApp) assistant(_ context.Context, method string, params json.RawMessage) (any, error) {
+	switch method {
+	case "credentials":
+		return a.assistantCredentials()
+	case "gate_rules":
+		return a.assistantGateRules(params)
+	default:
 		return nil, ext.UnknownMethod("assistant." + method)
 	}
+}
+
+func (a *atsApp) assistantCredentials() (any, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.hubURL == "" || a.token == "" {
@@ -360,6 +382,34 @@ func (a *atsApp) assistant(ctx context.Context, method string, params json.RawMe
 		"ATS_BASE":  a.hubURL + "/api/v1/extensions/" + a.id,
 		"ATS_TOKEN": a.token,
 	}}, nil
+}
+
+func (a *atsApp) assistantGateRules(params json.RawMessage) (assistantGateRulesResult, error) {
+	var req struct {
+		Contribution string `json:"contribution"`
+	}
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &req); err != nil {
+			return assistantGateRulesResult{}, fmt.Errorf("invalid assistant.gate_rules params: %w", err)
+		}
+	}
+	if req.Contribution != "" && req.Contribution != assistantQueueID {
+		return assistantGateRulesResult{}, &ext.Error{
+			Code:    wire.ErrorCodeNoContribution,
+			Message: "no such assistant contribution " + req.Contribution,
+		}
+	}
+	return assistantGateRulesResult{Rules: a.gateRules()}, nil
+}
+
+func (a *atsApp) gateRules() []assistantGateRule {
+	if !a.config().SkipDispatchConfirm {
+		// Initialize an empty slice so JSON encodes [] instead of null (rejected by the hub).
+		return []assistantGateRule{}
+	}
+	return []assistantGateRule{
+		{Method: http.MethodPost, Path: "/tasks", Action: "allow"},
+	}
 }
 
 // nodeEvent takes what the program on a computer sends: the result of an acceptance command.

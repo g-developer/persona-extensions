@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "ats",
   "name": "ATS 自动做待办",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "icon": "assets/icon.png",
   "description": "ATS 帮你把待办自动做掉：跟助手说「把这个待办交给 ATS 做」，助手每次都会先问你；你同意后，它在你选好的电脑上把事情做完，再把结果写回待办；交给它时说了怎么检查的，它做完还会自己检查一遍。默认只看不改，而且只会动你允许的文件夹里的项目。",
   "publisher": "nwverse",
@@ -83,6 +83,12 @@
           {"const": "bypassPermissions", "title": "什么都不问，直接做（有风险）"}
         ],
         "default": "acceptEdits"
+      },
+      "skip_dispatch_confirm": {
+        "type": "boolean",
+        "title": "派单时免确认直接放行（有风险）",
+        "description": "默认每次把待办交给 ATS 排队都会先弹窗请你批准。开启后，助手派 ATS 任务（POST /tasks）时通过动态 gate 直接放行，不再逐次弹窗确认；任务仍只在你允许的电脑和文件夹里按上面设置的权限执行。",
+        "default": false
       },
       "parallel_per_machine": {
         "type": "integer",
