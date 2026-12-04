@@ -42,6 +42,7 @@ type personPortraitsCacheKey struct {
 
 type extrasCacheKey struct {
 	ppKey            personPortraitsCacheKey
+	asOfDay          string
 	ov               *overview.State
 	ovPatternsLen    int
 	led              *ledger.State
@@ -62,7 +63,6 @@ type extrasCacheKey struct {
 type exitTraceCacheKey struct {
 	extrasKey extrasCacheKey
 	room      int
-	e1Min     bool
 }
 
 type memorySourceCache struct {
@@ -182,11 +182,14 @@ func exportPersonPortraitsWithIndex(idx *people.CardIndex, focusLimit int, lang 
 	return items
 }
 
-func (a *app) personPortraitsKey(st *store.State, gen uint64) personPortraitsCacheKey {
+func (a *app) personPortraitsKey(st *store.State, gen uint64, asOfDay string) personPortraitsCacheKey {
 	if st == nil {
 		return personPortraitsCacheKey{gen: gen}
 	}
-	today := latestActiveDay(st)
+	today := asOfDay
+	if today == "" {
+		today = latestActiveDay(st)
+	}
 	if today == "" && a.c != nil {
 		today = a.localDay()
 	}
@@ -293,12 +296,12 @@ func (a *app) cachedRulebookDedupRules() []memsrc.RulebookRule {
 	return out
 }
 
-func (a *app) buildExtrasKey(st *store.State, includeAllLedger bool) (extrasCacheKey, *overview.State, *ledger.State, *portrait.Portrait) {
+func (a *app) buildExtrasKey(st *store.State, includeAllLedger bool, asOfDay string) (extrasCacheKey, *overview.State, *ledger.State, *portrait.Portrait) {
 	a.memCacheMu.RLock()
 	gen := a.memCache.gen
 	a.memCacheMu.RUnlock()
 
-	ppKey := a.personPortraitsKey(st, gen)
+	ppKey := a.personPortraitsKey(st, gen, asOfDay)
 	var ov *overview.State
 	ovLen := 0
 	if a.ov != nil {
@@ -327,6 +330,7 @@ func (a *app) buildExtrasKey(st *store.State, includeAllLedger bool) (extrasCach
 	}
 	key := extrasCacheKey{
 		ppKey:            ppKey,
+		asOfDay:          asOfDay,
 		ov:               ov,
 		ovPatternsLen:    ovLen,
 		led:              led,
@@ -349,8 +353,9 @@ func (a *app) buildExtrasKey(st *store.State, includeAllLedger bool) (extrasCach
 // buildExtras assembles the overview L1 extras plus the v0.5 carrier Extra (ledger rules, 10-dim portrait,
 // and Focus people dual-channel exports) and v0.6 read-only Hub rulebook.Cache dedup & tombstone carrier Extras,
 // cached by immutable snapshot pointers so multi-page memory.entries reads and UI subpages avoid redundant O(N) rebuilds.
-func (a *app) buildExtras(st *store.State, includeAllLedger bool) []memsrc.Extra {
-	key, ov, led, pt := a.buildExtrasKey(st, includeAllLedger)
+// asOfDay is passed explicitly all the way through ledger, Focus people, and memsrc compilation (P0-11 / D4).
+func (a *app) buildExtras(st *store.State, includeAllLedger bool, asOfDay string) []memsrc.Extra {
+	key, ov, led, pt := a.buildExtrasKey(st, includeAllLedger, asOfDay)
 
 	a.memCacheMu.RLock()
 	if includeAllLedger {
@@ -383,9 +388,9 @@ func (a *app) buildExtras(st *store.State, includeAllLedger bool) []memsrc.Extra
 	if led != nil {
 		pol := a.ledgerPolicy()
 		if includeAllLedger {
-			carrier.LedgerItems = led.ExportAllWithPolicy(st, "", pol)
+			carrier.LedgerItems = led.ExportAllWithPolicy(st, asOfDay, pol)
 		} else {
-			carrier.LedgerItems = led.ExportResidentWithPolicy(st, "", pol)
+			carrier.LedgerItems = led.ExportResidentWithPolicy(st, asOfDay, pol)
 		}
 		if len(tombstones) > 0 && len(carrier.LedgerItems) > 0 {
 			carrier.LedgerItems = filterLedgerItemsByTombstones(carrier.LedgerItems, tombstones)
@@ -430,8 +435,8 @@ func (a *app) buildExtras(st *store.State, includeAllLedger bool) []memsrc.Extra
 }
 
 // memoryExtras returns the extras passed into memsrc.HubPageWith for live memory.entries RPCs.
-func (a *app) memoryExtras(st *store.State) []memsrc.Extra {
-	return a.buildExtras(st, false)
+func (a *app) memoryExtras(st *store.State, asOfDay string) []memsrc.Extra {
+	return a.buildExtras(st, false, asOfDay)
 }
 
 func matchesAnyLineageTombstone(ledgerRef string, evIDs []string, texts []string, tombstones []entry.LineageTombstone) bool {
@@ -486,7 +491,7 @@ func filterPortraitClaimsByTombstones(claims []entry.PortraitExportClaim, tombst
 
 // traceExtras returns the extras passed into memsrc.CompileResident / memsrc.TraceExits for ExitTrace audits.
 func (a *app) traceExtras(st *store.State) []memsrc.Extra {
-	return a.buildExtras(st, true)
+	return a.buildExtras(st, true, a.serviceAsOfDay())
 }
 
 // exitTraces compiles the current standing set and deterministic ExitTrace without taking the store lock,
@@ -497,15 +502,12 @@ func (a *app) exitTraces(st *store.State) ([]memsrc.Candidate, []entry.ExitTrace
 	}
 	eff := a.effectiveState(st)
 	room := memsrc.ResidentBytes
-	e1Min := false
-	if a.c != nil {
-		if a.c.Cfg.ResidentBytes > 0 {
-			room = a.c.Cfg.ResidentBytes
-		}
-		e1Min = a.c.Cfg.RecallE1MinEnabled()
+	if a.c != nil && a.c.Cfg.ResidentBytes > 0 {
+		room = a.c.Cfg.ResidentBytes
 	}
-	extrasKey, _, _, _ := a.buildExtrasKey(eff, true)
-	ek := exitTraceCacheKey{extrasKey: extrasKey, room: room, e1Min: e1Min}
+	asOfDay := a.serviceAsOfDay()
+	extrasKey, _, _, _ := a.buildExtrasKey(eff, true, asOfDay)
+	ek := exitTraceCacheKey{extrasKey: extrasKey, room: room}
 
 	a.memCacheMu.RLock()
 	if a.memCache.exitValid && a.memCache.exitKey == ek {
@@ -515,7 +517,7 @@ func (a *app) exitTraces(st *store.State) ([]memsrc.Candidate, []entry.ExitTrace
 	}
 	a.memCacheMu.RUnlock()
 
-	cands, traces := memsrc.CompileResidentWithOptions(eff, a.traceExtras(eff), room, memsrc.CompileOptions{E1MinLayout: e1Min})
+	cands, traces := memsrc.CompileResidentWithOptions(eff, a.buildExtras(eff, true, asOfDay), room, memsrc.CompileOptions{AsOfDay: asOfDay})
 
 	a.memCacheMu.Lock()
 	if a.memCache.gen == extrasKey.ppKey.gen {
@@ -536,16 +538,16 @@ func (a *app) memoryPage(p memsrc.Params) (memsrc.Result, memsrc.Counts, error) 
 	if snap == nil || snap.State == nil {
 		return memsrc.Result{}, memsrc.Counts{}, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	}
-	if a.c != nil {
-		if p.ResidentBytes == 0 {
-			p.ResidentBytes = a.c.Cfg.ResidentBytes
-		}
-		if !p.E1Min {
-			p.E1Min = a.c.Cfg.RecallE1MinEnabled()
-		}
+	if p.ResidentBytes == 0 && a.c != nil {
+		p.ResidentBytes = a.c.Cfg.ResidentBytes
 	}
 	eff := a.effectiveState(snap.State)
-	return memsrc.HubPageWith(eff, snap.Profile, a.memoryExtras(eff), p)
+	asOfDay := p.AsOfDay
+	if asOfDay == "" {
+		asOfDay = a.serviceAsOfDay()
+	}
+	p.AsOfDay = asOfDay
+	return memsrc.HubPageWith(eff, snap.Profile, a.memoryExtras(eff, asOfDay), p)
 }
 
 // warmMemoryPoolForSnapshot builds the sorted memory.entries pool synchronously for snap if snap is still
@@ -560,8 +562,8 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	}
 	residentBytes := a.c.Cfg.ResidentBytes
 	eff := a.effectiveState(snap.State)
-	e1Min := a.c.Cfg.RecallE1MinEnabled()
-	extras := a.memoryExtras(eff)
+	asOfDay := a.serviceAsOfDay()
+	extras := a.memoryExtras(eff, asOfDay)
 	if a.isClosed() || a.c.Live.Snapshot() != snap {
 		return
 	}
@@ -569,7 +571,7 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 		Contribution:  memorySourceID,
 		Limit:         1,
 		ResidentBytes: residentBytes,
-		E1Min:         e1Min,
+		AsOfDay:       asOfDay,
 	})
 }
 

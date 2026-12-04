@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
@@ -46,6 +47,7 @@ type app struct {
 	member                 bool         // a member hub of a group: the curator runs only on the centre
 	changed                int          // kb.changed events since start
 	dataDir                string       // the extension's data directory (trials leave their report there)
+	asOfDay                string       // optional explicit as-of day (YYYY-MM-DD) from `serve -as-of`; never read from env
 	lastTrial              string       // the last trial's summary (dryrun_hub.go)
 	source                 kbsrc.Source // tests can inject a source before init; production uses the hub
 	hubAPI                 hubapi.Hub   // the hub beyond the knowledge base: the assistant's runtime, the weekly report's notify
@@ -208,27 +210,31 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	a.c.OnPublish = a.onPublish
 	a.ensureLiveDeltaHooks()
 	st.Lock() // nothing runs yet: the health page's first snapshot
-	a.recalls = store.OpenRecall(st.Dir, st.S.Recall)
-	st.S.Recall = nil // moved to recall.json; dropped from state.json at its next save
-	if prev, err := profile.Load(st.Dir); err == nil && prev == nil && len(st.S.Entries) > 0 {
-		lang := cfg.Language
-		if lang == "" {
-			lang = in.Hub.Locale
+	if !a.readOnly {
+		a.recalls = store.OpenRecall(st.Dir, st.S.Recall)
+		st.S.Recall = nil // moved to recall.json; dropped from state.json at its next save
+		if prev, err := profile.Load(st.Dir); err == nil && prev == nil && len(st.S.Entries) > 0 {
+			lang := cfg.Language
+			if lang == "" {
+				lang = in.Hub.Locale
+			}
+			_ = profile.Save(st.Dir, profile.BuildWith(st.S, a.c.ProfileInput, time.Now(), lang))
 		}
-		_ = profile.Save(st.Dir, profile.BuildWith(st.S, a.c.ProfileInput, time.Now(), lang))
+		a.seedPortraitAtStart(st.S, st.Dir)
 	}
-	a.seedPortraitAtStart(st.S, st.Dir)
 	a.c.Publish()
 	st.Unlock()
 	memguard.Reclaim("startup")
-	go a.applyMarks(context.WithoutCancel(ctx)) // marks a pass's run left queued when the process stopped
-	a.scheduleLiveDeltaDrain()                  // replay any un-drained live-delta.jsonl left by a prior crash
-	go a.applyReruns()                          // rerun requests a pass's run left queued when the process stopped
-	go a.recover(ctx)
-	go a.migrate(ctx)
-	if !a.member {
-		go a.schedule(ctx)
-		a.startRulebookJobWorker(ctx)
+	if !a.readOnly {
+		go a.applyMarks(context.WithoutCancel(ctx)) // marks a pass's run left queued when the process stopped
+		a.scheduleLiveDeltaDrain()                  // replay any un-drained live-delta.jsonl left by a prior crash
+		go a.applyReruns()                          // rerun requests a pass's run left queued when the process stopped
+		go a.recover(ctx)
+		go a.migrate(ctx)
+		if !a.member {
+			go a.schedule(ctx)
+			a.startRulebookJobWorker(ctx)
+		}
 	}
 	go func() {
 		<-ctx.Done()
@@ -1443,12 +1449,26 @@ func (a *app) ledgerPolicy() ledger.Policy {
 	return ledger.DefaultPolicy()
 }
 
+// serviceAsOfDay returns the explicit as-of day (YYYY-MM-DD) for the service exit path:
+// when `serve -as-of` is explicitly provided it returns that day; otherwise it returns yesterday
+// (today - 1 day) in the curator's local timezone so online and offline cutoff slices share one
+// explicit as-of definition without any environment variable override (v0.8 P0-11 / D4).
+func (a *app) serviceAsOfDay() string {
+	if a != nil && a.asOfDay != "" {
+		return a.asOfDay
+	}
+	if a == nil || a.c == nil {
+		return prevDay(time.Now().Format("2006-01-02"))
+	}
+	return prevDay(a.localDay())
+}
+
 // ledgerResidentItems projects the ledger for portrait builds exactly as memory_source.go projects it for the
 // resident exit: st backs each rule's provenance (Scheme A quotes, scene types, high-start corrections) so
 // StandingQualified and HotSlotEligible agree with the live exit under the same policy.
 func (a *app) ledgerResidentItems(st *store.State) []entry.ResidentLedgerItem {
 	if ls := a.ledgerSnapshot(); ls != nil {
-		return ls.ExportResidentWithPolicy(st, "", a.ledgerPolicy())
+		return ls.ExportResidentWithPolicy(st, a.serviceAsOfDay(), a.ledgerPolicy())
 	}
 	return nil
 }
@@ -1608,9 +1628,11 @@ func (a *app) runLedgerMap(ctx context.Context, asOfDay string, skipModel bool, 
 			if ref == "" {
 				continue
 			}
-			if live := a.c.St.S.Entries[id]; live != nil && live.LedgerRef != ref {
+			if live := a.c.St.S.Entries[id]; live != nil && (live.LedgerRef != ref || live.Triggers != nil) {
 				live = a.c.St.MutateEntry(id)
 				live.LedgerRef = ref
+				// D5 single ownership: once owned by a LedgerRule, entry-level triggers are cleared.
+				live.Triggers = nil
 				changed = true
 			}
 		}
@@ -1626,6 +1648,143 @@ func (a *app) runLedgerMap(ctx context.Context, asOfDay string, skipModel bool, 
 		a.c.St.Unlock()
 	}
 	return res, nil
+}
+
+// compileIncrementalTriggers runs the shared budgeted DNF trigger compiler (Opus D8: exact same
+// curate.CompileRuleTriggers & Basis cache as `backfill-triggers`) on a read-only snapshot (never
+// holding store.Lock during model calls), then persists updates atomically under a short lock.
+func (a *app) compileIncrementalTriggers(ctx context.Context, asOfDay string, detOnly bool) (*curate.TriggerCompileReport, error) {
+	if a == nil || a.c == nil || a.c.St == nil {
+		return nil, errors.New("curator not ready")
+	}
+	if a.readOnly {
+		return nil, errors.New("read-only mode")
+	}
+	h := a.ensureLedger()
+	var ls *ledger.State
+	if h != nil {
+		_ = h.Reload()
+		ls = h.Snapshot().Clone()
+	}
+
+	snap, err := a.snapshotState()
+	if err != nil {
+		a.c.St.Lock()
+		snap = a.c.St.ReadProjection(time.Now())
+		a.c.St.Unlock()
+	}
+	pol := a.ledgerPolicy()
+	room := memsrc.ClampResidentBytes(a.c.Cfg.ResidentBytes)
+	extras := a.buildExtras(snap, false, asOfDay)
+	standingIDs := memsrc.StandingIDs(snap, extras, room, asOfDay)
+
+	var m model.Model
+	if !detOnly {
+		m = a.c.Model
+	}
+	rep, err := curate.CompileRuleTriggers(ctx, snap, ls, curate.TriggerCompileOptions{
+		Model:         m,
+		Tier:          model.Small,
+		DetOnly:       detOnly,
+		DryRun:        true,
+		AsOfDay:       asOfDay,
+		StandingIDs:   standingIDs,
+		ResidentBytes: room,
+		LedgerPolicy:  &pol,
+		Logf:          a.logf,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Collect live ledger-covered entry IDs for D5 cleanup.
+	ledgerCovered := map[string]bool{}
+	if ls != nil {
+		for _, r := range ls.Rules {
+			if r == nil || r.MergedInto != "" || !r.Status.Live() {
+				continue
+			}
+			ledgerCovered[r.ID] = true
+			for _, bid := range r.BaseEvidenceIDs() {
+				ledgerCovered[bid] = true
+			}
+		}
+	}
+
+	ledgerChanged := false
+	entryUpdates := map[string]*entry.TriggerSpec{}
+	for _, c := range rep.Compiled {
+		if c.Owner == curate.TriggerOwnerLedger && ls != nil {
+			if r := ls.Rules[c.RuleID]; r != nil {
+				oldJSON, _ := json.Marshal(r.Triggers)
+				newJSON, _ := json.Marshal(c.Spec)
+				if string(oldJSON) != string(newJSON) {
+					r.Triggers = c.Spec.Clone()
+					ledgerChanged = true
+					rep.PersistedUpdates++
+				}
+			}
+		} else if c.Owner == curate.TriggerOwnerEntry {
+			entryUpdates[c.RuleID] = c.Spec.Clone()
+		}
+	}
+
+	stateChanged := false
+	a.c.St.Lock()
+	for id, spec := range entryUpdates {
+		live := a.c.St.S.Entries[id]
+		if live == nil || !live.Live() {
+			continue
+		}
+		if strings.TrimSpace(live.LedgerRef) != "" || ledgerCovered[id] {
+			if live.Triggers != nil {
+				mut := a.c.St.MutateEntry(id)
+				mut.Triggers = nil
+				stateChanged = true
+				rep.StaleEntryTriggersCleared++
+			}
+			continue
+		}
+		oldJSON, _ := json.Marshal(live.Triggers)
+		newJSON, _ := json.Marshal(spec)
+		if string(oldJSON) != string(newJSON) {
+			mut := a.c.St.MutateEntry(id)
+			mut.Triggers = spec.Clone()
+			stateChanged = true
+			rep.PersistedUpdates++
+		}
+	}
+	// Clear any stale triggers on entries that acquired LedgerRef.
+	for id, live := range a.c.St.S.Entries {
+		if live != nil && live.Triggers != nil && (strings.TrimSpace(live.LedgerRef) != "" || ledgerCovered[id]) {
+			mut := a.c.St.MutateEntry(id)
+			mut.Triggers = nil
+			stateChanged = true
+			rep.StaleEntryTriggersCleared++
+		}
+	}
+	if stateChanged {
+		if serr := a.c.St.Save(); serr != nil {
+			a.c.St.Unlock()
+			return rep, fmt.Errorf("save state after trigger compile: %w", serr)
+		}
+		a.c.Publish()
+	}
+	a.c.St.Unlock()
+
+	if h != nil && ls != nil && ledgerChanged {
+		ls.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if uerr := h.Update(func(cur *ledger.State) (bool, error) {
+			*cur = *ls
+			return true, nil
+		}); uerr != nil {
+			return rep, fmt.Errorf("save ledger after trigger compile: %w", uerr)
+		}
+	}
+	if stateChanged || ledgerChanged {
+		a.invalidateMemoryCaches()
+	}
+	return rep, nil
 }
 
 // runPostWeeklyLedgerMap executes S12b_ledger_map inside RunWeekly under weekly-checkpoint.json protection.
